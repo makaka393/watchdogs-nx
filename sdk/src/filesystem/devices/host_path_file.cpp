@@ -12,6 +12,7 @@
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/devices/host_path_entry.h>
 #include <rex/filesystem/devices/host_path_file.h>
+#include "read_ahead.h"
 #include "startup_trace.h"
 
 #include <algorithm>
@@ -701,7 +702,7 @@ HostPathFile::HostPathFile(uint32_t file_access, HostPathEntry* entry,
    * serving a stale copy would mean a corrupt save.
    */
   if (file_handle_ && entry && entry->is_read_only() && !wants_write &&
-      (REXCVAR_GET(masseffect_io_cache_mb) > 0 || REXCVAR_GET(masseffect_io_ranges_mb) > 0)) {
+      (REXCVAR_GET(masseffect_io_cache_mb) > 0 || REXCVAR_GET(masseffect_io_ranges_mb) > 0 || read_ahead::On())) {
     cache_id_ = IdOfPath(entry->path());
   }
   // Startup trace / preload (startup_trace.cpp): same read-only condition, so saves and profiles
@@ -709,7 +710,10 @@ HostPathFile::HostPathFile(uint32_t file_access, HostPathEntry* entry,
   if (file_handle_ && entry && entry->is_read_only() && !wants_write) {
     trace_tag_ = startup_trace::OnOpen(static_cast<HostPathDevice*>(entry->device()), entry->path());
   }
-  if (file_handle_ && kb > 0 && entry && entry->is_read_only() && !wants_write) {
+  // lego-movie-nx (2026-12-25): or read ahead in the background, and then no window. Not for a stand-in file (packed(): the
+  // background thread opens the host's file itself).
+  ahead_ = cache_id_ && read_ahead::On() && !static_cast<HostPathEntry*>(entry)->packed();
+  if (file_handle_ && kb > 0 && entry && entry->is_read_only() && !wants_write && !ahead_) {
     const int64_t max = REXCVAR_GET(masseffect_io_windows_max);
     if (g_live_windows.fetch_add(1, std::memory_order_relaxed) < max) {
       window_size_ = static_cast<size_t>(kb) * 1024u;
@@ -904,7 +908,41 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
     return X_STATUS_SUCCESS;
   }
   const bool eligible_range = cache_id_ && EligibleRange(request);
-  if (active_window_ && request && request <= window_size_ / kSubmissionMaxFraction) {
+  // lego-movie-nx (2026-12-25, rex_io_ahead_kb): read_ahead.cpp in place of the window: what is in memory or on its way,
+  // then a range asked for before, then the card.
+  if (ahead_ && request && request <= read_ahead::LongestRequest()) {
+    const auto& path = static_cast<HostPathEntry*>(entry())->host_path();
+    const uint64_t size = entry()->size();
+    if (const auto held = read_ahead::Read(cache_id_, path, size, file_handle_.get(), byte_offset, buffer, true)) {
+      *out_bytes_read = request;
+      g_hits.fetch_add(1, std::memory_order_relaxed);
+      g_bytes_ram.fetch_add(request, std::memory_order_relaxed);
+      if (eligible_range && held != read_ahead::kWhole)
+        SaveRange(cache_id_, byte_offset, uint32_t(request), buffer.data(), request);
+      return X_STATUS_SUCCESS;
+    }
+    if (eligible_range) {
+      if (auto data = SearchRange(cache_id_, byte_offset, uint32_t(request))) {
+        const size_t n = std::min(data->size(), request);
+        std::memcpy(buffer.data(), data->data(), n);
+        *out_bytes_read = n;
+        g_ranges_hits.fetch_add(1, std::memory_order_relaxed);
+        g_ranges_bytes_ram.fetch_add(n, std::memory_order_relaxed);
+        return X_STATUS_SUCCESS;
+      }
+    }
+    if (read_ahead::Read(cache_id_, path, size, file_handle_.get(), byte_offset, buffer, false)) {
+      *out_bytes_read = request;
+      g_filled.fetch_add(1, std::memory_order_relaxed);
+      if (eligible_range) {
+        g_ranges_failures.fetch_add(1, std::memory_order_relaxed);
+        g_ranges_bytes_disk.fetch_add(request, std::memory_order_relaxed);
+        SaveRange(cache_id_, byte_offset, uint32_t(request), buffer.data(), request);
+      }
+      return X_STATUS_SUCCESS;
+    }
+    // The end of the file, an error, no memory: the direct read answers.
+  } else if (active_window_ && request && request <= window_size_ / kSubmissionMaxFraction) {
     // The request falls entirely within what is already in RAM.
     if (window_bytes_ && byte_offset >= window_start_ &&
         byte_offset + request <= window_start_ + window_bytes_) {

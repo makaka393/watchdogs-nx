@@ -65,6 +65,14 @@ REXCVAR_DEFINE_INT32(masseffect_io_warning_ms, 8, "Filesystem",
 REXCVAR_DEFINE_INT32(masseffect_io_us_per_kb, 0, "Filesystem",
                      "Diagnostic (Mac): every NtReadFile sleeps this many microseconds per KiB read after the read, to "
                      "emulate the Switch SD card (~100 = 13 ms per 128 KiB); 0 = off.");
+// The base's port 898 (ncaa14-nx, 2026-12-09, the white helmet shells): XFile::Read told the file's completion ports and signalled
+// the file before NtReadFile wrote the I/O status block (and set the event), so a waiter could wake to the status block
+// as the game left it (STATUS_PENDING written before an overlapped read). NT writes the status block first.
+REXCVAR_DEFINE_BOOL(ncaa14_io_complete_after_iosb, true, "Kernel",
+                    "NtReadFile tells the file's completion ports and signals the file after it has written the I/O "
+                    "status block and set the event, as NT does. false: inside the read, before the status block, as "
+                    "before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(masseffect_io_summary_s, 15, "Filesystem",
                      "How many seconds between [io] summaries (0 = never).");
 // deadpool-nx (v1.0.1, 25a2e309): NtOpenFile is (handle, access, attributes, io status, ShareAccess, OpenOptions).
@@ -85,6 +93,11 @@ REXCVAR_DEFINE_BOOL(pgr3_io_async_trace, false, "Filesystem",
                     "pgr3-nx (diagnostic): logs the first 64 overlapped reads of 64 KB or more (the file, the event, "
                     "the status block, the thread and the guest callers)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+#if defined(__SWITCH__)
+extern "C" void RexYieldRunReport(uint32_t* longest_us, uint32_t* thread, uint32_t* sleeps);  // core/threading_posix.cpp
+extern "C" void RexPollReport(uint32_t* rests, uint32_t* waits, uint32_t* longest_us, uint32_t* longest_at);  // core/threading_switch.cpp
+#endif
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
@@ -315,6 +328,20 @@ void MaybeSummaryIo(uint64_t now_us) {
       "[io] keep-open: {} opens reused a parked handle, {} closes parked theirs, {} closed beyond the cap, {} parked "
       "now; {} size queries answered without a stat",
       keep.reused, keep.parked, keep.evicted, keep.live, keep.restats_skipped);
+#if defined(__SWITCH__)
+  // The threads that polled for long (MaybeYield, switch_yield_long_run_ms): a run of seconds is a game standing still.
+  uint32_t run_us = 0, run_thread = 0, run_sleeps = 0;
+  RexYieldRunReport(&run_us, &run_thread, &run_sleeps);
+  if (run_us)
+    REXKRNL_INFO("[threads] polling: the longest wait of a thread by yields alone {:.1f} ms (thread {:X}), put to sleep {} times",
+                 run_us / 1000.0, run_thread, run_sleeps);
+  // The game's loops that wait by reading memory alone (rex_poll_turn): how often one rested, the longest wait and which loop's.
+  uint32_t rests = 0, waits = 0, longest_us = 0, longest_at = 0;
+  RexPollReport(&rests, &waits, &longest_us, &longest_at);
+  if (rests)
+    REXKRNL_INFO("[threads] bare waits: {} of more than switch_poll_spin_us, {} rests; the longest {:.2f} ms (the loop at {:08X})", waits, rests,
+                 longest_us / 1000.0, longest_at);
+#endif
 
   /*
    * The line that tells whether a block cache is worth it and whether the window has anything to do.
@@ -366,6 +393,9 @@ void MaybeSummaryIo(uint64_t now_us) {
       ranges.bytes_live / (1024.0 * 1024.0), ranges.cap_mb, ranges.cap_drops, ranges.low_floor,
       ranges.floor_kb, ranges.over_ceiling, ranges.sequential,
       ranges.sequential_bytes / (1024.0 * 1024.0), ranges.no_memory ? " [OFF: out of memory]" : "");
+  if (const std::string ahead = rex::filesystem::ReadAheadReport(); !ahead.empty()) {
+    REXKRNL_INFO("[io] {}", ahead);
+  }
   if (const std::string async = AsyncReadsSummary(); !async.empty()) {
     REXKRNL_INFO("[io] {}", async);
   }
@@ -747,6 +777,9 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
   bool apc_queued = false;
 
   bool signal_event = false;
+  static const bool complete_after_iosb = REXCVAR_GET(ncaa14_io_complete_after_iosb);  // port 898
+  X_STATUS read_status = X_STATUS_SUCCESS;
+  uint32_t read_bytes = 0;
   auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(event_handle);
   if (event_handle && !ev) {
     result = X_STATUS_INVALID_HANDLE;
@@ -827,7 +860,10 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
       const uint64_t io_us_start = NowUs();
       result = file->Read(buffer.guest_address(), buffer_length,
                           byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
-                          &bytes_read, apc_context.guest_address());
+                          &bytes_read, apc_context.guest_address(),
+                          /*notify_completion=*/!complete_after_iosb);  // port 898: told below, after the status block
+      read_status = result;
+      read_bytes = bytes_read;
       if (const int32_t us_kb = REXCVAR_GET(masseffect_io_us_per_kb); us_kb > 0 && bytes_read) {
         std::this_thread::sleep_for(std::chrono::microseconds(uint64_t(us_kb) * bytes_read / 1024));
       }
@@ -895,6 +931,11 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
 
   if (ev && signal_event) {
     ev->Set(0, false);
+  }
+  // Port 898: the completion ports told and the file signalled last, after the status block and the event, as NT's I/O
+  // manager completes a request (signal_event is set only by the synchronous branch that called Read above).
+  if (complete_after_iosb && signal_event && file) {
+    file->CompleteIo(apc_context.guest_address(), read_bytes, read_status);
   }
 
   // Log detailed completion info for debugging async IO issues

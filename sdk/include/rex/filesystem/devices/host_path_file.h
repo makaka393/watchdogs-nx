@@ -77,6 +77,8 @@ StatsRanges ReadStatsRanges();
 // until it holds no more than keep_bytes (0: all); the bytes freed. The title's memory governor calls it while the heap
 // is short (the cache is up to masseffect_io_ranges_mb of heap: 64 MB). A dropped range is read from the SD again.
 uint64_t TrimRangeCache(uint64_t keep_bytes);
+// lego-movie-nx (2026-12-25, rex_io_ahead_kb): what read_ahead.cpp did since the call before; empty: nothing.
+std::string ReadAheadReport();
 
 class HostPathFile : public File {
  public:
@@ -136,6 +138,7 @@ class HostPathFile : public File {
   X_STATUS DirectRead(std::span<uint8_t> buffer, size_t byte_offset, size_t* out_bytes_read);
 
   std::unique_ptr<rex::filesystem::FileHandle> file_handle_;
+  bool ahead_ = false;  // lego-movie-nx (2026-12-25): read through read_ahead.cpp
 
   std::vector<uint8_t> window_;
   size_t window_start_ = 0;
