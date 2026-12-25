@@ -85,6 +85,11 @@ renut_push_constants_skip_compare = false
 banjo_renut_shared_dedupe = false
 switch_yield_backoff_us = 50
 switch_yield_spin = 0
+# The game's loops that wait for another thread by reading memory alone rest between two looks, and threads that hold every core while
+# no frame comes are set aside for a moment: without these the game could stand still until HOME was pressed (2026-12-25).
+switch_poll_spin_us = 20
+switch_poll_rest_us = 25
+switch_core_relief_ms = 100
 
 # Lightened active Switch profiling & diagnostics (toggle profiler overlay in PLUS+MINUS Debug tab; L3+R3 = frame capture)
 switch_profile_stacks = false
@@ -135,6 +140,7 @@ banjo_xma_frame_cache_mb = 96
 masseffect_io_ranges_mb = 160
 masseffect_io_ranges_min_kb = 1
 rex_io_ranges_auto_off_mb = 0
+rex_io_ahead_kb = 256
 switch_guest_stack_mb = 2
 switch_thread_stack_pool = 1
 heap_used_bitmap = true
@@ -171,12 +177,13 @@ ssasr_handover_pingpong = false
 watchdogs_color_handover_pingpong = true
 sasrt_gpu_lazy_depth_resolve = false
 watchdogs_gpu_wave9_shaders = true
-banjo_renut_anisotropy_cap = 2
+banjo_renut_anisotropy_cap = 4
+watchdogs_aniso = 4
 watchdogs_shadow_cull_alpha = false
 watchdogs_shadow_cull_max_verts = 0
 watchdogs_cubemap_cull_max_verts = 0
 watchdogs_renut_cube_resolve_mips = true
-watchdogs_perf_preset = "performance"
+watchdogs_perf_preset = "auto"
 watchdogs_trim_far_traffic = true
 watchdogs_disable_paraboloid_reflections = true
 watchdogs_disable_depth_prepass = true
