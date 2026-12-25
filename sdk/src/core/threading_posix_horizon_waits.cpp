@@ -275,6 +275,23 @@ REXCVAR_DEFINE_BOOL(switch_yield_wake_on_progress, false, "Kernel",
                     "ends early when the title reports progress "
                     "(RexProgressBump: Blur's jobs finishing or being pushed). "
                     "false: a plain sleep");
+// Watch Dogs (2026-12-25): see MaybeYield.
+REXCVAR_DEFINE_INT32(switch_yield_long_run_ms, 8, "Kernel",
+                     "Switch: a thread whose yields come no more than switch_yield_long_run_gap_us apart for longer than this (a polling "
+                     "loop whose turns take longer than switch_yield_backoff's 20 us) sleeps too, once in a millisecond. Without it such "
+                     "a loop never let a thread of lower priority run on its core, not even the one it waited for. 0: off")
+    .range(0, 1000);
+REXCVAR_DEFINE_INT32(switch_yield_long_run_gap_us, 100, "Kernel",
+                     "switch_yield_long_run_ms: how far apart the yields of one run may lie, in microseconds (an emulator, where "
+                     "everything takes longer: 400)")
+    .range(20, 5000);
+// The longest such run since RexYieldRunReport was last asked, and its thread.
+std::atomic<uint32_t> g_rex_yield_run_longest_us{0}, g_rex_yield_run_thread{0}, g_rex_yield_run_sleeps{0};
+extern "C" void RexYieldRunReport(uint32_t* longest_us, uint32_t* thread, uint32_t* sleeps) {
+  *longest_us = g_rex_yield_run_longest_us.exchange(0, std::memory_order_relaxed);
+  *thread = g_rex_yield_run_thread.load(std::memory_order_relaxed);
+  *sleeps = g_rex_yield_run_sleeps.exchange(0, std::memory_order_relaxed);
+}
 #endif
 
 // blur-nx (2026-11-13, #34): the progress word and the threads asleep on it
@@ -452,6 +469,29 @@ void MaybeYield() {
     const auto now = std::chrono::steady_clock::now();
     in_a_row =
         now - previous < std::chrono::microseconds(20) ? in_a_row + 1 : 0;
+    // Watch Dogs (2026-12-25, switch_yield_long_run_ms): a loop whose turns take longer than those 20 us (its jobs' wait, sub_8337E2D0:
+    // it tries to run a job between two yields) never looked like polling. It yielded for good, and Horizon's yield passes a
+    // core on to threads of the same priority alone: with the last job on a thread of lower priority on this core, neither
+    // ever got on. By time, then: a run is yields no more than switch_yield_long_run_gap_us apart.
+    thread_local std::chrono::steady_clock::time_point run_from{}, run_slept{};
+    if (now - previous > std::chrono::microseconds(REXCVAR_GET(switch_yield_long_run_gap_us)))
+      run_from = run_slept = now;
+    if (const int32_t long_ms = REXCVAR_GET(switch_yield_long_run_ms);
+        long_ms > 0 && now - run_from > std::chrono::milliseconds(long_ms)) {
+      const uint32_t run_us = uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(now - run_from).count());
+      if (run_us > g_rex_yield_run_longest_us.load(std::memory_order_relaxed)) {
+        g_rex_yield_run_longest_us.store(run_us, std::memory_order_relaxed);
+        g_rex_yield_run_thread.store(current_thread_system_id(), std::memory_order_relaxed);
+      }
+      if (now - run_slept > std::chrono::milliseconds(1)) {
+        const timespec rest = {0, std::clamp(REXCVAR_GET(switch_yield_backoff_us), 1, 2000) * 1000L};
+        nanosleep(&rest, nullptr);
+        g_rex_yield_run_sleeps.fetch_add(1, std::memory_order_relaxed);
+        previous = run_slept = std::chrono::steady_clock::now();
+        __sync_synchronize();
+        return;
+      }
+    }
     // blur-nx (2026-11-13, #26): the first yields of a quick run as a spin (no
     // kernel call). The keys read at every call, as switch_yield_backoff (a
     // yield before the toml is loaded must not decide them).

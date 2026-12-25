@@ -18,6 +18,7 @@ REX_EXTERN(__imp__sub_83983A78);
 REX_EXTERN(__imp__sub_83983D38);
 REX_EXTERN(__imp__sub_839848D0);
 REX_EXTERN(__imp__sub_839840B8);
+extern "C" void rex_poll_turn(uint32_t where);  // sdk/src/core/threading_switch.cpp
 
 namespace watchdogs::wave38 {
 
@@ -55,6 +56,7 @@ template <uint32_t kShift>
       continue;
     }
     if ((uint32_t(e) & 0xFFFFu) != expected_gen) {
+      rex_poll_turn(0x83373A6Cu);  // a slot taken but not yet filled: the thread that fills it may need this core
       continue;
     }
     const uint32_t cnt = uint32_t((e >> 17) & 0x7FFFu);

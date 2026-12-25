@@ -26,6 +26,7 @@ extern "C" size_t RexGuestCallChains(char* out, size_t cap);
 namespace
 {
     constexpr uint64_t POLL_NS = 250'000'000ull;
+    constexpr uint64_t RELIEF_POLL_NS = 50'000'000ull;     // the looks with the relief on (see Relieve)
     constexpr uint64_t REDUMP_NS = 2'000'000'000ull;
     constexpr uint64_t HITCH_NS = 100'000'000ull;          // a frame slower than this is a hitch
     constexpr uint64_t HITCH_REPORT_NS = 1'000'000'000ull; // hitches are summed up at most once a second
@@ -49,7 +50,7 @@ namespace
     constexpr size_t MAX_WAITS = 256;
     constexpr uint64_t QUIET_REDUMP_NS = 30'000'000'000ull; // the second quiet dump, if reads have not resumed
     constexpr int MAX_QUIET_DUMPS = 2;
-    constexpr int TRIGGER_POLLS = 4;                        // the stall_dump file is looked for once a second
+    constexpr uint64_t TRIGGER_NS = 1'000'000'000ull;       // the stall_dump file is looked for once a second
     bool g_waits = false;
     uint64_t g_quietTicks = 0;                              // 0: no quiet trigger
     std::string g_triggerPath;                              // <log folder>stall_dump
@@ -176,6 +177,77 @@ namespace
 
             svcSetThreadActivity(capture.handle, ThreadActivity_Runnable);
         }
+    }
+
+    // Watch Dogs (2026-12-25): a way out for threads that hold every core while they wait. In the console's stops of that morning `main`
+    // and three job threads stood in the game's bare waiting loops at 100 % of a core each, and the thread they waited for was ready but
+    // never given one: Horizon shares no core between threads of one priority. Leaving for the HOME menu and coming back let the game on,
+    // since every thread is stopped and queued anew. The same from inside: when no frame has come for g_reliefTicks, each thread that ran
+    // all the time since the last look is stopped for a moment and let on, which puts it behind the ready ones of its priority; a thread
+    // that did not run is left alone (the dump stops them all in turn, and then the one that waits may lose its core again).
+    // tools/poll_turns.py mends the loops known; this is for any other. A thread at work (loading) loses 0.4 % of its time by it, 2 % after
+    // half a second without a frame.
+    constexpr uint64_t RELIEF_HOLD_NS = 200'000ull;        // the core takes another thread; one of lower priority gets this much
+    constexpr uint64_t RELIEF_LONG_HOLD_NS = 1'000'000ull; // after RELIEF_LONG_NS without a frame
+    constexpr uint64_t RELIEF_LONG_NS = 500'000'000ull;
+    uint64_t g_reliefTicks = 0;                            // 0: off
+    TicksSeen g_reliefSeen[MAX_THREADS];
+    size_t g_reliefSeenCount = 0;
+
+    // Horizon counts a thread's time when its core changes threads, so one that holds its core for good shows none. This thread, above
+    // them all, runs on each core for a moment, which has the time of the one there counted.
+    void VisitCores()
+    {
+        uint64_t cores = 0;
+        if (R_FAILED(svcGetInfo(&cores, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)))
+            cores = 0x7;
+        for (int core = 0; core < 4; core++)
+        {
+            if (cores & (1ull << core))
+                svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
+        }
+        svcSetThreadCoreMask(CUR_THREAD_HANDLE, -1, 0x7);
+    }
+
+    // Notes every thread's time on a core.
+    void NoteTicks()
+    {
+        VisitCores();
+        const size_t count = os::switch_cpu_profiler::CopyThreads(g_threads, MAX_THREADS);
+        g_reliefSeenCount = 0;
+        for (size_t i = 0; i < count; i++)
+            g_reliefSeen[g_reliefSeenCount++] = { g_threads[i].handle, ThreadTicks(g_threads[i].handle) };
+    }
+
+    // Stops and lets on, one after the other, the threads that held a core for 9 tenths of the time since NoteTicks. Their names in who.
+    int Relieve(uint64_t noted, uint64_t holdNs, char* who, size_t cap)
+    {
+        VisitCores();
+        const uint64_t elapsed = armGetSystemTick() - noted;
+        const uint32_t self = threadGetCurHandle();
+        const size_t count = os::switch_cpu_profiler::CopyThreads(g_threads, MAX_THREADS);
+        int held = 0;
+        size_t at = 0;
+        who[0] = 0;
+        for (size_t i = 0; i < count; i++)
+        {
+            const uint32_t handle = g_threads[i].handle;
+            if (handle == 0 || handle == self)
+                continue;
+            const TicksSeen* seen = std::find_if(g_reliefSeen, g_reliefSeen + g_reliefSeenCount,
+                [handle](const TicksSeen& s) { return s.handle == handle; });
+            if (seen == g_reliefSeen + g_reliefSeenCount || (ThreadTicks(handle) - seen->ticks) * 10 < elapsed * 9)
+                continue;
+            // Nothing between pause and resume may allocate, lock or log.
+            if (R_FAILED(svcSetThreadActivity(handle, ThreadActivity_Paused)))
+                continue;
+            svcSleepThread(int64_t(holdNs));
+            svcSetThreadActivity(handle, ThreadActivity_Runnable);
+            held++;
+            if (at + 1 < cap)
+                at += size_t(std::max(0, snprintf(who + at, cap - at, "%s%.23s", at ? ", " : "", g_threads[i].name)));
+        }
+        return held;
     }
 
     void AppendOffset(std::string& out, uint64_t address)
@@ -382,12 +454,15 @@ namespace
         int quietEpisode = 0;
         int quietDumps = 0;
         uint64_t lastQuietDump = 0;
-        int polls = 0;
+        uint64_t lastTrigger = armGetSystemTick();
         char header[256];
+        // The relief (Relieve): when the threads' times were noted (0: not in this wait for a frame), how often it was done, and when.
+        uint64_t noted = 0, reliefFrom = 0;
+        int reliefs = 0, reliefEpisodes = 0;
 
         while (true)
         {
-            svcSleepThread(POLL_NS);
+            svcSleepThread(int64_t(g_reliefTicks != 0 ? RELIEF_POLL_NS : POLL_NS));
 
             const uint64_t lastFrame = g_lastFrameTick.load(std::memory_order_acquire);
             const uint64_t now = armGetSystemTick();
@@ -411,9 +486,9 @@ namespace
             const double sinceReadS = double(armTicksToNs(now - lastReadTick)) / 1e9;
 
             // On demand: a file named stall_dump in the log folder (deleted first, so one file is one dump).
-            if (!g_triggerPath.empty() && ++polls >= TRIGGER_POLLS)
+            if (!g_triggerPath.empty() && now - lastTrigger >= armNsToTicks(TRIGGER_NS))
             {
-                polls = 0;
+                lastTrigger = now;
                 struct stat st;
                 if (stat(g_triggerPath.c_str(), &st) == 0)
                 {
@@ -457,6 +532,45 @@ namespace
             if (lastFrame == 0)
                 continue; // No frame yet (boot): the frame triggers wait for the first.
 
+            // The relief. (A return from the HOME menu or from sleep looks like a long wait for a frame: the times are noted, and the
+            // next look finds frames again.)
+            if (g_reliefTicks != 0)
+            {
+                const uint64_t waited = now - lastFrame;
+                if (waited < g_reliefTicks / 2)
+                {
+                    noted = 0;
+                    if (reliefs != 0)
+                    {
+                        if (reliefEpisodes <= 200)
+                            os::switch_cpu_profiler::WriteLogF("[relief] #%d: frames again; %d threads set aside in all, the first %.0f ms ago\n",
+                                reliefEpisodes, reliefs, double(armTicksToNs(now - reliefFrom)) / 1e6);
+                        reliefs = 0;
+                    }
+                }
+                else if (noted == 0)
+                {
+                    NoteTicks();
+                    noted = armGetSystemTick();
+                }
+                else if (waited >= g_reliefTicks && now - noted >= armNsToTicks(RELIEF_POLL_NS / 2))
+                {
+                    char who[160];
+                    const bool longer = waited >= armNsToTicks(RELIEF_LONG_NS);
+                    const int held = Relieve(noted, longer ? RELIEF_LONG_HOLD_NS : RELIEF_HOLD_NS, who, sizeof(who));
+                    if (held != 0 && reliefs == 0)
+                    {
+                        reliefFrom = now;
+                        if (++reliefEpisodes <= 200)
+                            os::switch_cpu_profiler::WriteLogF("[relief] #%d: no frame for %.0f ms (%llu so far); set aside for a moment: %s\n",
+                                reliefEpisodes, double(armTicksToNs(waited)) / 1e6, frames, who);
+                    }
+                    reliefs += held;
+                    NoteTicks();
+                    noted = armGetSystemTick();
+                }
+            }
+
             // Frames that took over 100 ms but not long enough for a stall: the stutters. (A stall counts too,
             // once it ends.)
             if (now - lastHitchReport >= armNsToTicks(HITCH_REPORT_NS))
@@ -473,7 +587,7 @@ namespace
                 }
                 lastHitchReport = now;
             }
-            if (now - lastFrame >= g_thresholdTicks)
+            if (g_thresholdTicks != 0 && now - lastFrame >= g_thresholdTicks)
             {
                 if (!stalled)
                 {
@@ -505,10 +619,13 @@ namespace
 
 extern "C" const char* RexSwitchLogDir(void);
 
-void os::switch_stall_watch::Start(double seconds, double quiet_seconds, bool waits)
+void os::switch_stall_watch::Start(double seconds, double quiet_seconds, bool waits, int relief_ms)
 {
-    if (g_started || seconds <= 0.0)
+    if (g_started || (seconds <= 0.0 && relief_ms <= 0))
         return;
+    g_reliefTicks = relief_ms > 0 ? armNsToTicks(uint64_t(std::max(relief_ms, 60)) * 1'000'000ull) : 0;
+    if (seconds <= 0.0)
+        seconds = quiet_seconds = 0.0, waits = false;  // the relief alone: no dumps
 
     g_base = os::switch_cpu_profiler::ModuleBase();
     g_size = os::switch_cpu_profiler::ModuleSize();
@@ -537,8 +654,10 @@ void os::switch_stall_watch::Start(double seconds, double quiet_seconds, bool wa
         if (R_SUCCEEDED(threadStart(&g_thread)))
         {
             g_started = true;
-            os::switch_cpu_profiler::WriteLogF("Stall watchdog: thread dumps after %.1f s without a frame, frames over %llu ms counted\n",
-                seconds, (unsigned long long)(HITCH_NS / 1'000'000ull));
+            os::switch_cpu_profiler::WriteLogF("Stall watchdog: thread dumps after %.1f s without a frame%s, frames over %llu ms counted; "
+                "threads that hold their cores set aside for a moment after %d ms without a frame%s (switch_core_relief_ms)\n",
+                seconds, seconds > 0.0 ? "" : " (off)", (unsigned long long)(HITCH_NS / 1'000'000ull), relief_ms,
+                g_reliefTicks != 0 ? "" : " (off)");
             os::switch_cpu_profiler::WriteLogF("Stall watchdog: guest waits in the dumps %s; quiet dumps after %.0f s without a file "
                 "read%s; on-demand dump: a file named %s\n", waits ? "on" : "off", quiet_seconds,
                 g_quietTicks != 0 ? "" : " (off)", g_triggerPath.empty() ? "(no log folder: off)" : g_triggerPath.c_str());

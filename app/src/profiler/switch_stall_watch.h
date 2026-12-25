@@ -20,7 +20,9 @@
 // named stall_dump put in logs/rex/, for instance over FTP: the watchdog deletes it and dumps).
 namespace os::switch_stall_watch
 {
-    void Start(double seconds, double quiet_seconds, bool waits);
+    // relief_ms (switch_core_relief_ms): threads that hold their cores that long without a frame are set aside for a moment, so that a
+    // thread they wait for gets one (0: never). Works with seconds = 0 (no dumps) too.
+    void Start(double seconds, double quiet_seconds, bool waits, int relief_ms);
 
     // Called once per presented frame (the game's main thread).
     void OnFrame();

@@ -17,7 +17,8 @@ import re
 import subprocess
 
 NM = next((p for p in (os.path.join(os.environ.get('DEVKITPRO', ''), 'devkitA64', 'bin', 'aarch64-none-elf-nm.exe'),
-                        'C:/devkitPro/devkitA64/bin/aarch64-none-elf-nm.exe') if os.path.isfile(p)),
+                        'C:/devkitPro/devkitA64/bin/aarch64-none-elf-nm.exe',
+                        '/opt/devkitpro/devkitA64/bin/aarch64-none-elf-nm') if os.path.isfile(p)),
           'aarch64-none-elf-nm')
 WIN = re.compile(r'^==== ([0-9.]+) s \| mode: (\w+) \| game ([0-9.]+) fps')
 THREAD = re.compile(r'^-- thread (\d+) "([^"]*)": CPU ([0-9.]+)% \| priority (0x[0-9A-Fa-f]+), preferred core (-?\d+), '

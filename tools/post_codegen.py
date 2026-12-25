@@ -48,7 +48,10 @@ import glob
 import os
 import re
 import subprocess
+import shutil
 import sys
+import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import codegen_stamp  # noqa: E402  (port 762)
@@ -107,10 +110,88 @@ def module_folders(gen, scratch):
     return found
 
 
+# From the base (its port 683 and the numbered steps of 2026-12-17). RENUT_POST_FROM=N: steps before #N are left out (the tree holds
+# what they made: a copy saved by RENUT_POST_TO=N-1); RENUT_POST_TO=N: the run ends after step #N; RENUT_POST_FRESH=1: the
+# --restore steps are left out (a tree straight from the generator holds nothing to take back).
+# The slow steps that treat every generated file on its own (each file's new text depends on that file alone; the header's
+# block they add is the same whatever they find): run on RENUT_POST_JOBS parts of the files at once. A part is a folder of
+# links to the real files with a copy of the header; the copies have to come out equal, and one of them goes back.
+PER_FILE = {'single_floats.py', 'ro_constants_cfg.py', 'stack_forward.py', 'float_loads.py', 'store_cards.py', 'dot_merge.py',
+            'byte_loops.py', 'interlocked.py', 'late_forms.py', 'ssasr_float_loose.py', 'flush_hoist.py', 'vsel_neon.py',
+            'vec_unaligned_loads.py', 'vmx_float_macros.py', 'inline_memcalls.py', 'frame_traffic.py', 'loop_locals.py',
+            'leaf_locals.py', 'loop_locals.py', 'vec_lane_index.py', 'vec_cvt_fixed.py', 'vec_lvlx_splat.py',
+            'vec_shift_whole.py', 'vupkd3d_neon.py', 'fma_single.py', 'fnm_sign.py', 'near_exact.py',
+            'vec_unaligned_stores.py', 'vec_dcbz_zva.py', 'loop_barriers.py', 'ro_constants.py', 'ssasr_loose_barriers.py', 'ssasr_stale_census.py'}
+_JOBS = int(os.environ.get('RENUT_POST_JOBS', '1') or 1)
+
+
+def run_sharded(args):
+    """The exit code, or None: not a call this form knows (it then runs as one)."""
+    args = list(args)
+    if '--restore' in args:
+        return None
+    if os.path.basename(args[0]) == 'loop_barriers.py' and len(args) == 2:  # (the folder alone)
+        at = 1
+    elif args.count('--gen') == 1:
+        at = args.index('--gen') + 1
+    else:
+        return None
+    gen = os.path.abspath(args[at])
+    names = [f for f in os.listdir(gen) if re.search(r'_recomp\.\d+\.cpp$', f)]
+    pchs = [f for f in os.listdir(gen) if f.endswith('_pch.h')]
+    if len(names) < _JOBS * 2 or len(pchs) != 1:
+        return None
+    names.sort(key=lambda f: -os.path.getsize(os.path.join(gen, f)))
+    with tempfile.TemporaryDirectory(prefix='post_codegen_', dir=os.environ.get('RENUT_POST_TMP')) as tmp:
+        procs, folders = [], []
+        for k in range(_JOBS):
+            folder = os.path.join(tmp, str(k))
+            os.mkdir(folder)
+            for f in names[k::_JOBS]:
+                os.symlink(os.path.join(gen, f), os.path.join(folder, f))
+            if k == 0 and os.path.isdir(os.path.join(gen, 'hot')):
+                os.symlink(os.path.join(gen, 'hot'), os.path.join(folder, 'hot'))
+            shutil.copyfile(os.path.join(gen, pchs[0]), os.path.join(folder, pchs[0]))
+            folders.append(folder)
+            procs.append(subprocess.Popen([sys.executable, *args[:at], folder, *args[at + 1:]], cwd=ROOT))
+        codes = [p.wait() for p in procs]
+        if any(codes):
+            return next(c for c in codes if c)
+        texts = {open(os.path.join(f, pchs[0]), 'rb').read() for f in folders}
+        if len(texts) != 1:
+            print('post_codegen: the parts wrote different headers', flush=True)
+            return 97
+        new = texts.pop()
+        real = os.path.join(gen, pchs[0])
+        if new != open(real, 'rb').read():
+            with open(real, 'wb') as f:
+                f.write(new)
+    return 0
+
+
+_STEP = [0]
+_POST_FROM = int(os.environ.get('RENUT_POST_FROM', '0') or 0)
+_POST_TO = int(os.environ.get('RENUT_POST_TO', '0') or 0)
+_POST_FRESH = os.environ.get('RENUT_POST_FRESH') == '1'
+
+
 def run(*args):
-    result = subprocess.run([sys.executable, *args], cwd=ROOT)
-    if result.returncode != 0:
-        sys.exit(f'post_codegen: {os.path.basename(args[0])} failed ({result.returncode})')
+    _STEP[0] += 1
+    n = _STEP[0]
+    name = f'{os.path.basename(args[0])} {" ".join(a for a in args[1:] if a.startswith("--"))}'
+    if n < _POST_FROM or (_POST_FRESH and '--restore' in args):
+        print(f'post_codegen: step #{n} {name} left out (RENUT_POST_FROM / RENUT_POST_FRESH)', flush=True)
+        return
+    start = time.monotonic()
+    code = run_sharded(args) if _JOBS > 1 and os.path.basename(args[0]) in PER_FILE else None
+    if code is None:
+        code = subprocess.run([sys.executable, *args], cwd=ROOT).returncode
+    print(f'post_codegen: step #{n} {name} {time.monotonic() - start:.1f} s', flush=True)
+    if code != 0:
+        sys.exit(f'post_codegen: {os.path.basename(args[0])} failed ({code})')
+    if _POST_TO and n >= _POST_TO:
+        print(f'post_codegen: stopped after step #{n} (RENUT_POST_TO)', flush=True)
+        sys.exit(0)
 
 
 def game_xex():
@@ -159,7 +240,8 @@ def main():
         print(codegen_stamp.WARNING, flush=True)
         if os.environ.get('RENUT_POST_CODEGEN_STRICT') == '1':
             sys.exit(1)
-    if codegen_stamp.header(gen, tree) and tree == 'other':
+    # (A run that goes on in the middle keeps the header with what the steps before it wrote there.)
+    if _POST_FROM <= 1 and codegen_stamp.header(gen, tree) and tree == 'other':
         print('post_codegen: the generated header put back as it was before any step (post_codegen.pch)', flush=True)
     # cpu_aggressive (2026-10-16): the late rewrites below change statements the analyses parse (r1l for ctx.r1,
     # REX_LR_WRITE_SAME, computed gotos, hoisted checks): on a tree that was processed before they are taken back out
@@ -409,6 +491,9 @@ def main():
     run(tool('late_forms.py'), '--gen', gen)
     # renut-ultimate (2026-12-14, game-code idea 254): tiny functions inlined as text in hot copies.
     run(tool('tiny_calls.py'), '--gen', gen)
+    # Watch Dogs (2026-12-25): the game's loops that wait by reading memory alone rest between two looks, else they can hold
+    # every core of the console and the game stands still. Last of all: it changes no line's number and nothing above knows it.
+    run(tool('poll_turns.py'), gen)
     config = open(os.path.join(APP, 'renut_config.toml'), encoding='utf-8').read()
     extras = [name for key, name in (('non_volatile_as_local', 'non-volatile locals'), ('non_argument_as_local', 'non-argument locals'),
                                      ('fp_mode_lookahead', 'fp mode lookahead'), ('div_inline', 'CPU rounds 1-3'))

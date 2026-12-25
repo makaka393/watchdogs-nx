@@ -34,6 +34,11 @@ REXCVAR_DEFINE_INT32(banjo_slow_frame_profile_ms, 0, "Nuts&Bolts/Profiler",
     "their own (0 = off).")
     .range(0, 1000)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Watch Dogs (2026-12-25): see Relieve in stall_watch_switch.cpp.
+REXCVAR_DEFINE_INT32(switch_core_relief_ms, 100, "Nuts&Bolts/Profiler",
+                     "Switch: when no frame has come for this many milliseconds, threads that held a core all the while are stopped for a moment, "
+                     "so that a thread they wait for gets it (what leaving for the HOME menu and coming back does); 0: never")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(banjo_stall_watch_seconds, 1, "Nuts&Bolts/Profiler",
     "[Switch] Stall watchdog: after this many seconds without a game frame, write what every thread is doing to "
     "logs/rex/banjo_profiler.log, and count frames over 100 ms (0 = off).")
@@ -212,7 +217,7 @@ void Start() {
   os::switch_cpu_profiler::Start(REXCVAR_GET(banjo_cpu_profiler));
   os::switch_stall_watch::Start(static_cast<double>(REXCVAR_GET(banjo_stall_watch_seconds)),
                                 static_cast<double>(REXCVAR_GET(banjo_stall_watch_quiet_seconds)),
-                                REXCVAR_GET(banjo_stall_watch_waits));
+                                REXCVAR_GET(banjo_stall_watch_waits), REXCVAR_GET(switch_core_relief_ms));
 #endif
 }
 

@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <algorithm>
 #include <atomic>   // banjo-nx (2026-10-27): the system core
 #include <cstring>  // banjo-nx (2026-10-20, from sa2-nx): RexSwitchSetThreadMaskOf
 #include <mutex>
@@ -1038,5 +1039,52 @@ void RexSwitchThreadExit(void) {
 }
 
 }  // extern "C"
+
+// Watch Dogs (2026-12-25): one more look of a guest loop that waits by reading memory alone (`while (*flag != 2) {}` in Havok's
+// solver, sub_83BCE738; tools/poll_turns.py puts this call on its way back). The Xbox 360 has six hardware threads; Horizon has four
+// cores here and never shares one between threads of the same priority, so `main` and three job threads that waited so held all four
+// while the thread they waited for stood ready: the game stood still until HOME was pressed (four times on 2026-12-25, by the stall
+// watchdog's dumps). A wait looks again for switch_poll_spin_us, then rests between two looks; a rest, unlike a yield, lets threads
+// of lower priority on too. where: the loop's address in the game, for the report ([threads] in the log every 15 s).
+REXCVAR_DEFINE_INT32(switch_poll_spin_us, 20, "Kernel",
+                     "Switch: how long a waiting loop of the game's that reads memory alone looks again and again before it rests, in microseconds");
+REXCVAR_DEFINE_INT32(switch_poll_rest_us, 25, "Kernel",
+                     "Switch: its rest between two looks from then on, in microseconds; 0: never, as before (such loops can hold every core)");
+
+static std::atomic<uint32_t> g_poll_rests{0}, g_poll_waits{0}, g_poll_longest_us{0}, g_poll_longest_at{0};
+
+extern "C" void RexPollReport(uint32_t* rests, uint32_t* waits, uint32_t* longest_us, uint32_t* longest_at) {
+  *rests = g_poll_rests.exchange(0, std::memory_order_relaxed);
+  *waits = g_poll_waits.exchange(0, std::memory_order_relaxed);
+  *longest_us = g_poll_longest_us.exchange(0, std::memory_order_relaxed);
+  *longest_at = g_poll_longest_at.load(std::memory_order_relaxed);
+}
+
+extern "C" void rex_poll_turn(uint32_t where) {
+  constexpr uint64_t kTicksPerUs = 19;  // 19.2 MHz
+  static thread_local uint64_t last = 0, from = 0;
+  static thread_local bool rested = false;
+  const uint64_t now = armGetSystemTick();
+  if (now - last > 5 * kTicksPerUs) {  // the last look was longer ago than a turn takes: a wait of its own
+    from = now;
+    rested = false;
+  }
+  last = now;
+  const int32_t rest_us = REXCVAR_GET(switch_poll_rest_us);
+  if (rest_us <= 0 || now - from < uint64_t(std::clamp(REXCVAR_GET(switch_poll_spin_us), 0, 100000)) * kTicksPerUs) {
+    __asm__ __volatile__("isb");
+    return;
+  }
+  svcSleepThread(int64_t(std::min(rest_us, 2000)) * 1000);
+  last = armGetSystemTick();
+  g_poll_rests.fetch_add(1, std::memory_order_relaxed);
+  if (!rested) g_poll_waits.fetch_add(1, std::memory_order_relaxed);
+  rested = true;
+  const uint32_t waited_us = uint32_t(std::min<uint64_t>((last - from) / kTicksPerUs, UINT32_MAX));
+  if (waited_us > g_poll_longest_us.load(std::memory_order_relaxed)) {
+    g_poll_longest_us.store(waited_us, std::memory_order_relaxed);
+    g_poll_longest_at.store(where, std::memory_order_relaxed);
+  }
+}
 
 #endif  /* REX_PLATFORM_SWITCH */

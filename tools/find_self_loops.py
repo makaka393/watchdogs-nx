@@ -15,7 +15,8 @@ import struct
 import subprocess
 import sys
 
-NM = r'C:\devkitPro\devkitA64\bin\aarch64-none-elf-nm.exe'
+import os
+NM = next((p for p in (r'C:\devkitPro\devkitA64\bin\aarch64-none-elf-nm.exe', '/opt/devkitpro/devkitA64/bin/aarch64-none-elf-nm') if os.path.isfile(p)), 'aarch64-none-elf-nm')
 
 
 def sections(path):

@@ -179,6 +179,12 @@ static thread_local bool t_guest_wait_hook_ok = false;
 // one it waits for.
 extern "C" void rex_spin_hint(void) { rex::thread::MaybeYield(); }
 
+// Watch Dogs (2026-12-25): one more look of a guest loop that waits by reading memory alone (tools/poll_turns.py). The Switch's:
+// core/threading_switch.cpp.
+#if !REX_PLATFORM_SWITCH
+extern "C" void rex_poll_turn(uint32_t) { rex::thread::MaybeYield(); }
+#endif
+
 // Port 424 (2026-11-30; Theft4-NX's guest thread start hook, its U20 commit 0216cef0): the app sees each XThread once,
 // on that thread, before its guest code runs (XThread::Execute): entry and context are the start address and parameter
 // as the guest created the thread, base the guest memory, name the XThread's name so far, game_cpu the hardware thread
