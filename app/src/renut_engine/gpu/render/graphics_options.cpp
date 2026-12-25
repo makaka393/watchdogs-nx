@@ -3,6 +3,9 @@
  */
 #include "renut_engine/gpu/render/graphics_options.h"
 
+#include <algorithm>
+#include <mutex>
+#include <atomic>
 #include <cstdlib>
 #include <string>
 
@@ -110,9 +113,14 @@ REXCVAR_DEFINE_INT32(banjo_renut_anisotropy_cap, 0, "Nuts&Bolts/Graphics",
                      "NOT pixel-identical (2026-10-28, GPU block, the user's call): the most anisotropic filtering any "
                      "texture gets: 0 the game's own (as on the Xbox 360), 1 none, 2/4/8 at most that ratio. The "
                      "heaviest shaders read 14-21 textures a pixel; a high ratio multiplies each read. Compare runs "
-                     "with and without it (the renderer's GPU ms)")
-    .range(0, 16)
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+                     "with and without it (the renderer's GPU ms). Also while the game runs")
+    .range(0, 16);
+REXCVAR_DEFINE_INT32(watchdogs_aniso, 0, "WatchDogs/GPU",
+                     "Anisotropic filtering of every texture with mip levels that is filtered linearly: 2, 4 or 8 to 1. The game "
+                     "itself asks for none on nearly all of them, which makes roads and walls seen at an angle a blur in the "
+                     "distance. 0: the game's own (banjo_renut_anisotropy_cap limits it then). Costs GPU time alone. Also while "
+                     "the game runs")
+    .range(0, 16);
 REXCVAR_DEFINE_STRING(renut_anisotropic_filtering, "Game", "Nuts&Bolts/Graphics",
                       "Anisotropic texture filtering: the game's own, or at least 2x, 4x, 8x or "
                       "16x.")
@@ -316,13 +324,76 @@ int32_t DynamicStepLines(bool docked) {  // sasrt-nx (2026-11-09): sasrt_dynamic
   return v < 9 ? 9 : v > 72 ? 72 : v;
 }
 
-uint32_t AnisotropyCap() {
-  static const int value = int(REXCVAR_GET(banjo_renut_anisotropy_cap));
-  return value > 0 ? uint32_t(value) : 0u;
+// Watch Dogs (2026-12-25): the game asks for no anisotropic filtering on nearly every texture (of 64 samplers made in the city 55 have
+// none and 9 have 2:1, whatever its TextureFilteringQuality says), and a cap can only take away: roads and walls seen at an angle were a
+// blur in the distance. watchdogs_aniso gives every texture with mip levels that is filtered linearly this ratio instead.
+// Also while the game runs (the menu's row, watchdogs_bench's "aniso=4", the automatic preset when the GPU is short of time):
+// SamplerSlotLocked keeps both figures with every sampler it remembers, so a new one is taken from the next draw on.
+namespace {
+struct AnisotropyState {
+  std::mutex mutex;
+  int32_t cap = 0;     // banjo_renut_anisotropy_cap
+  int32_t asked = 0;   // watchdogs_aniso
+  int32_t test = -1;   // the test's; -1: none
+  int32_t limit = 16;  // the automatic preset's
+};
+// What every texture bound asks for: bit 31 set once it is worked out, the ratio every mipmapped texture gets (under 2: the game's own) in
+// bits 8-15, the most a texture gets (0: no limit) in bits 0-7.
+std::atomic<uint32_t> g_anisotropy_now{0};
+
+void WorkOutAnisotropy(const AnisotropyState &s) {
+  const int32_t forced = std::clamp(s.test >= 0 ? s.test : std::min(s.asked, s.limit), 0, 16);
+  const int32_t cap = forced >= 2 ? forced : std::clamp(s.cap, 0, 16);
+  g_anisotropy_now.store(0x80000000u | uint32_t(forced) << 8 | uint32_t(cap), std::memory_order_relaxed);
+}
+AnisotropyState &Anisotropy() {
+  static AnisotropyState state;
+  static const bool read = [] {
+    state.cap = int32_t(REXCVAR_GET(banjo_renut_anisotropy_cap));
+    state.asked = int32_t(REXCVAR_GET(watchdogs_aniso));
+    WorkOutAnisotropy(state);
+    const auto follow = [](const char *key, int32_t AnisotropyState::*value) {
+      rex::cvar::RegisterChangeCallback(key, [value](std::string_view, std::string_view text) {
+        std::lock_guard lock(state.mutex);
+        state.*value = std::max(0, std::atoi(std::string(text).c_str()));
+        WorkOutAnisotropy(state);
+      });
+    };
+    follow("banjo_renut_anisotropy_cap", &AnisotropyState::cap);
+    follow("watchdogs_aniso", &AnisotropyState::asked);
+    return true;
+  }();
+  (void)read;
+  return state;
+}
+uint32_t AnisotropyNow() {
+  const uint32_t now = g_anisotropy_now.load(std::memory_order_relaxed);
+  if (now) [[likely]]
+    return now;
+  Anisotropy();
+  return g_anisotropy_now.load(std::memory_order_relaxed);
+}
+void SetAnisotropy(int32_t AnisotropyState::*value, int32_t ratio) {
+  AnisotropyState &s = Anisotropy();
+  std::lock_guard lock(s.mutex);
+  s.*value = ratio;
+  WorkOutAnisotropy(s);
+}
+} // namespace
+
+void SetTestAnisotropy(int32_t ratio) { SetAnisotropy(&AnisotropyState::test, ratio); }
+void SetAnisotropyLimit(int32_t ratio) { SetAnisotropy(&AnisotropyState::limit, ratio); }
+int32_t AskedAnisotropy() {
+  AnisotropyState &s = Anisotropy();
+  std::lock_guard lock(s.mutex);
+  return s.asked;
 }
 
+uint32_t AnisotropyCap() { return AnisotropyNow() & 0xFFu; }
+
 uint32_t MinAnisotropy() {
-  return g_latched.min_anisotropy;
+  const uint32_t forced = AnisotropyNow() >> 8 & 0xFFu;
+  return forced >= 2 ? forced : g_latched.min_anisotropy;
 }
 
 } // namespace renut::gpu

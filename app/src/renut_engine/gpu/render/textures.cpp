@@ -33,6 +33,8 @@
 #include <atomic>
 #include <condition_variable>  // port 171
 #include <functional>
+#include <map>
+#include <tuple>
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/render/graphics_options.h"
 #include "renut_engine/gpu/render/surfaces.h"
@@ -100,6 +102,11 @@ REXCVAR_DEFINE_BOOL(watchdogs_renut_fmt8_alias, false, "WatchDogs/Renut",
                     "physical base page. false: as before. Read at start")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_INT32(watchdogs_texture_stale_frames, 900, "WatchDogs/GPU",
+                     "watchdogs_texture_cache_cap_mb: how many frames a texture was not bound for before it may go. Pictures in the "
+                     "emulator (watchdogs_renut_depth_backup_copy off) take 30: a new screen-sized texture is made in each frame then")
+    .range(4, 100000)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(watchdogs_texture_cache_cap_mb, 0, "WatchDogs/Renut",
                      "Soft cap (MB) on deko3d image heap usage; when exceeded, evicts cold CPU-uploaded "
                      "textures (never GPU-written resolve targets) unused for >= 180 frames and releases "
@@ -2735,16 +2742,31 @@ uint64_t g_texture_epoch = 1;  // banjo-nx (2026-10-19, CPU proposal 2)
 uint64_t g_layout_epoch = 1;   // banjo-nx (2026-10-26): see textures.h
 uint64_t g_depth_epoch = 1;    // banjo-nx (2026-10-19, render-thread proposal 3)
 
+void BumpAllTextureBindings() {
+  for (uint32_t &epoch : g_texture_page_epochs)
+    ++epoch;
+  ++g_texture_bind_gen;
+  ++g_texture_epoch;
+}
+
 void AdvanceTextureFrameLocked() {
   ++g_frame;
   g_texture_frame = g_frame;
+  // The kept bindings hold their samplers: a new texture filtering (watchdogs_aniso) reaches them only this way.
+  static uint32_t filtering = 0;
+  if (const uint32_t now = MinAnisotropy() << 8 | AnisotropyCap(); now != filtering) {
+    if (filtering)
+      BumpAllTextureBindings();
+    filtering = now;
+  }
   DrainPhysicalMemoryFreesLocked();
   ApplyUnlocksLocked();
   if (g_frame % kEvictCheckFrames == 0)
     EvictIdleTexturesLocked();
 #if defined(PLUME_DEKO3D)
   static const int32_t cap_mb = REXCVAR_GET(watchdogs_texture_cache_cap_mb);
-  if (cap_mb > 0 && IsDeko3D() && g_frame % kColdCheckFrames == 0) {
+  static const uint32_t stale_frames = uint32_t(REXCVAR_GET(watchdogs_texture_stale_frames));
+  if (cap_mb > 0 && IsDeko3D() && g_frame % std::min<uint64_t>(kColdCheckFrames, stale_frames) == 0) {
     const uint64_t cap_bytes = uint64_t(cap_mb) << 20;
     const uint64_t cur_bytes = plume::GetDeko3DStats().imageBytes;
     if (cur_bytes > cap_bytes) {
@@ -2759,7 +2781,7 @@ void AdvanceTextureFrameLocked() {
       for (const auto &[va, t] : g_textures) {
         if (!t || t->gpu_written)
           continue;
-        if (g_frame - t->used_frame >= 900u) {
+        if (g_frame - t->used_frame >= stale_frames) {
           const uint64_t est = std::max<uint64_t>(
               t->sample_known ? (uint64_t(t->sample_sizes[0]) + uint64_t(t->sample_sizes[1]))
                               : (uint64_t(t->alloc_width) * uint64_t(t->alloc_height)),
@@ -2782,8 +2804,8 @@ void AdvanceTextureFrameLocked() {
         }
         static uint32_t cap_logged = 0;
         if (cap_logged++ < 32) {
-          RGPU_INFO("Textures: cache cap {} MB (imageBytes {} MB) evicted {}/{} stale (>=900f) textures (~{} MB est)",
-                    cap_mb, cur_bytes >> 20, evicted, stale.size(), reclaimed >> 20);
+          RGPU_INFO("Textures: cache cap {} MB (imageBytes {} MB) evicted {}/{} stale (>={}f) textures (~{} MB est)",
+                    cap_mb, cur_bytes >> 20, evicted, stale.size(), stale_frames, reclaimed >> 20);
         }
       }
     }
@@ -4051,8 +4073,47 @@ uint64_t HostTextureBytes(const HostTexture &t) {
 
 } // namespace
 
+REXCVAR_DEFINE_BOOL(renut_texture_census, false, "Renut",
+                    "Diagnostic: with each memory report, the textures that take the most memory by size, format and levels, how many "
+                    "there are of each kind and how long ago they were last bound");
+
+namespace {
+void TextureCensusLocked() {
+  struct Kind {
+    uint32_t count = 0, targets = 0, dynamic = 0, linear = 0, bound_lately = 0;
+    uint64_t bytes = 0, uploads = 0;
+    u32 example = 0;
+  };
+  std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, u32, u32>, Kind> kinds;
+  for (const auto &[va, t] : g_textures) {
+    if (!t || !t->texture)
+      continue;
+    TextureFetch fetch;
+    std::memcpy(fetch.dword, t->desc, sizeof(fetch.dword));
+    Kind &k = kinds[{t->alloc_width, t->alloc_height, t->depth, t->mip_levels, u32(t->guest_format), u32(t->host_format)}];
+    ++k.count;
+    k.targets += t->render_target;
+    k.dynamic += t->dynamic;
+    k.linear += !fetch.Tiled();
+    k.bound_lately += g_frame - t->used_frame <= 2;
+    k.bytes += HostTextureBytes(*t);
+    k.example = va;
+  }
+  std::vector<std::pair<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, u32, u32>, Kind>> list(kinds.begin(), kinds.end());
+  std::sort(list.begin(), list.end(), [](const auto &a, const auto &b) { return a.second.bytes > b.second.bytes; });
+  for (size_t i = 0; i < std::min<size_t>(list.size(), 14); ++i) {
+    const auto &[key, k] = list[i];
+    RGPU_INFO("[census] {:.1f} MB: {} of {}x{}x{}, {} levels, guest format {} (host {}); {} resolve targets, {} dynamic, {} linear, {} "
+              "bound lately; e.g. {:08X}", double(k.bytes) / 1048576.0, k.count, std::get<0>(key), std::get<1>(key), std::get<2>(key),
+              std::get<3>(key), std::get<4>(key), std::get<5>(key), k.targets, k.dynamic, k.linear, k.bound_lately, k.example);
+  }
+}
+} // namespace
+
 TextureMemory TextureMemoryLocked() {
   TextureMemory usage;
+  if (REXCVAR_GET(renut_texture_census))
+    TextureCensusLocked();
   for (const auto &[va, t] : g_textures) {
     if (!t || !t->texture)
       continue;
@@ -4167,11 +4228,19 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
   {
     static uint64_t made[6] = {};  // by the fetch constant's field: 0-1 none, 2-5 2:1-16:1
     ++made[std::min<uint32_t>(aniso, 5u)];
+    static uint64_t mips[4] = {};  // of those with mip levels: blended, nearest; and which of them the filtering reaches
+    if (fetch.MipFilter() != TextureFilter::BaseMap && fetch.MaxMipLevel() > fetch.MinMipLevel()) {
+      ++mips[fetch.MipFilter() == TextureFilter::Point ? 1 : 0];
+      mips[2] += desc.maxAnisotropy >= 2;
+      mips[3] += desc.minFilter != plume::RenderFilter::LINEAR || desc.magFilter != plume::RenderFilter::LINEAR;
+    }
     const uint64_t total = made[0] + made[1] + made[2] + made[3] + made[4] + made[5];
     if ((total & (total - 1)) == 0 && total >= 16)
       RGPU_INFO("[renut] samplers made: {} without anisotropy, {} at 2:1, {} at 4:1, {} at 8:1, {} at 16:1 (the game's "
-                "own; banjo_renut_anisotropy_cap {})",
-                made[0] + made[1], made[2], made[3], made[4], made[5], AnisotropyCap());
+                "own; watchdogs_aniso: at least {}, at most {}); with mip levels {} (blended {}, nearest {}), filtered "
+                "anisotropically now {}, point-sampled {}",
+                made[0] + made[1], made[2], made[3], made[4], made[5], MinAnisotropy(), AnisotropyCap(), mips[0] + mips[1],
+                mips[0], mips[1], mips[2], mips[3]);
     const uint32_t cap = AnisotropyCap();
     if (cap && desc.anisotropyEnabled && desc.maxAnisotropy > cap) {
       desc.maxAnisotropy = cap;

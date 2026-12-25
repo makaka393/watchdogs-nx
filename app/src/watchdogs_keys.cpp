@@ -174,3 +174,47 @@ void RenutSaveConfig() {}
 REXCVAR_DEFINE_STRING(profile, "default", "WatchDogs",
                       "Performance profile: default or safe (disables aggressive GPU/CPU shortcuts)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// The game's own rows in the port's menu (hold PLUS + MINUS): the graphics preset, at once, and the test that goes through
+// several presets and logs what each costs (d3d/hooks/device.cpp).
+#include "game_menu.h"
+static void WatchDogsMenuRows(std::vector<blur::GameMenuDialog::Setting>& settings, int language, const std::string&) {
+  const bool russian = language == 6  /* game_menu_text.h */;
+  const auto add = [&](const char* key, const char* label, const char* help,
+                       std::vector<blur::GameMenuDialog::Choice> choices, bool in_file) {
+    if (!rex::cvar::GetFlagInfo(key))
+      return;
+    blur::GameMenuDialog::Setting row;
+    row.key = key;
+    row.label = label;
+    row.help = help;
+    row.choices = std::move(choices);
+    row.always_in_file = in_file;
+    settings.push_back(std::move(row));
+  };
+  add("watchdogs_perf_preset", russian ? "Графика" : "Graphics",
+      russian ? "Дальность прорисовки, детализация и тени. Авто добавляет детали, когда есть запас. Меняется сразу, размер теней после перезапуска."
+              : "Draw distance, detail and shadows. At once; the size of shadows with the next start.",
+      {{russian ? "Авто (держит 30 к/с)" : "Auto (holds 30 fps)", "auto", "\"auto\""},
+       {russian ? "Качество" : "Quality", "quality", "\"quality\""},
+       {russian ? "Баланс" : "Balanced", "balanced", "\"balanced\""},
+       {russian ? "Скорость" : "Performance", "performance", "\"performance\""},
+       {russian ? "Как на Xbox 360" : "As on the Xbox 360", "off", "\"off\""}},
+      true);
+  add("watchdogs_aniso", russian ? "Чёткость дальних текстур" : "Texture filtering",
+      russian ? "Дороги и стены под углом: чем больше, тем резче вдали и тем больше работы видеочипу. Меняется сразу."
+              : "Roads and walls at an angle: higher is sharper in the distance and costs GPU time. At once.",
+      {{"2x", "2", "2"}, {"4x", "4", "4"}, {"8x", "8", "8"}, {russian ? "Как на Xbox 360" : "As on the Xbox 360", "0", "0"}},
+      true);
+  // The first set is the author's "performance" as released (v1.0.1), for a comparison on the console.
+  static const std::string test =
+      "performance, LodScale=0.34, KillLodScale=0.26, RealTreesLodScale=0.32, VegetationLodScale=0.45, "
+      "ClustersLodScale=0.34, TerrainLodScale=0.6, BuildingKillDistance=155, BuildingWorldKillDistance=145, aniso=1|"
+      "performance, aniso=1|auto, detail=0, aniso=1|auto, detail=0, aniso=2|auto, detail=0, aniso=4|auto, detail=0, aniso=8|"
+      "auto, detail=0.5, aniso=4|auto, detail=1, aniso=4|auto, detail=1, FXAAQualityLevel=0, aniso=4|quality, aniso=1|off, aniso=1";
+  add("watchdogs_bench", russian ? "Замер графики" : "Graphics test",
+      russian ? "Стой на месте: игра сама переберёт режимы по кругу и запишет в журнал цену каждого."
+              : "Stand still: the game goes through the presets and logs what each costs.",
+      {{russian ? "Выкл" : "Off", "", "\"\""}, {russian ? "Вкл" : "On", test, "\"" + test + "\""}}, false);
+}
+[[maybe_unused]] static const bool g_watchdogs_menu_rows = (blur::SetGameMenuRows(&WatchDogsMenuRows), true);

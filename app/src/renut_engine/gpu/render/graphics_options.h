@@ -48,6 +48,12 @@ plume::RenderFormat SurfaceColorFormat(const d3d::SurfaceDesc &desc);
 uint32_t MinAnisotropy();
 // banjo-nx (2026-10-28, GPU block): banjo_renut_anisotropy_cap (0: the game's own).
 uint32_t AnisotropyCap();
+// The cap from the next draw on; -1: the key's again. 'keep': the key's value itself (what -1 goes back to).
+// watchdogs_aniso: the test's ratio in its place (1: the game's own filtering, -1: no test), and the most the automatic preset
+// lets it have while the GPU is short of time.
+void SetTestAnisotropy(int32_t ratio);
+void SetAnisotropyLimit(int32_t ratio);
+int32_t AskedAnisotropy();
 // banjo-nx (2026-10-28, GPU block): dynamic resolution's keys (render/surfaces.cpp).
 bool DynamicResolutionOn();  // either mode's (rr6-nx 2026-11-22)
 bool DynamicModeOn(bool docked);  // rr6-nx (2026-11-22): banjo_renut_dynamic_resolution_handheld / _docked, as set now

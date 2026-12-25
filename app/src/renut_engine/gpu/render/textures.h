@@ -324,6 +324,8 @@ inline void BumpTextureBindings(const HostTexture &t) {
   BumpTexturePage(t.base_page);
   BumpTextureVa(t.guest_va);
 }
+// Every binding is made again (something all of them hold changed: the texture filtering, watchdogs_aniso).
+void BumpAllTextureBindings();
 inline uint64_t TextureBindingEpoch(u32 page, u32 va) {
   return uint64_t(g_texture_page_epochs[TextureEpochBucket(page)]) << 32 | g_texture_va_epochs[TextureEpochBucket(va)];
 }
