@@ -9,7 +9,9 @@ assembler (.incbin): GCC needs minutes and gigabytes for an initializer list of 
 Output: app/out/renut_switch/shader_cache_switch.cpp and spirv_cache.zst (cmake/banjo_renut_gpu.cmake,
 BANJO_RENUT_SHADER_CACHE_CPP). The cache is game data: never committed or distributed apart from the NRO.
 
-Usage: python tools/renut_switch_shader_cache.py [--pc app/out/pc-me]
+Usage: python tools/renut_switch_shader_cache.py [--pc app/out/pc-me] [--no-spirv]
+       (--no-spirv, lego-movie-nx: the table alone, for a deko3d-only NRO: nothing reads the SPIR-V there, and
+       7,637 shaders' would take 16 MB of the console's memory)
        python tools/renut_switch_shader_cache.py --only <folder of shader captures> --out-dir app/out/renut_switch_dist
 
 --only (2026-10-22, the distribution build): the table of those shaders alone (the ones the game makes at runtime,
@@ -100,6 +102,15 @@ def main():
     m = re.search(r'const uint8_t g_compressedSpirvCache\[\]\s*=\s*\{(.*?)\};', text, re.S)
     if not m:
         sys.exit('renut_switch_shader_cache: no g_compressedSpirvCache in the PC shader cache')
+    if '--no-spirv' in sys.argv:
+        text = text[:m.start(1)] + '0' + text[m.end(1):]
+        text = re.sub(r'(const size_t g_spirvCache(?:Dec|C)ompressedSize\s*=\s*)\d+', r'\g<1>0', text)
+        out = os.path.join(out_dir, 'shader_cache_switch.cpp')
+        open(out + '.tmp', 'w', encoding='utf-8').write(text)
+        os.replace(out + '.tmp', out)
+        print(f'renut_switch_shader_cache: {os.path.getsize(src) >> 20} MB -> {os.path.getsize(out) >> 10} KB of '
+              f'source, no SPIR-V ({out})')
+        return
     # renut-ultimate (2026-11-20, port 194; TFU-nx's): XenosRecomp writes the blobs to files and the source takes them
     # with #embed (13,000 shaders as number lists made a 400 MB source); read the file it names (the PC build's own path
     # on this machine). A list (BANJO_SHADER_CACHE_LIST=1) is read as before.

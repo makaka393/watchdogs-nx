@@ -11,6 +11,7 @@
 
 #include "ppc/instruction.h"
 
+#include <algorithm>
 #include <unordered_set>
 
 #include <rex/codegen/phases.h>
@@ -180,28 +181,34 @@ void cleanupAbsorbedGapFills(CodegenContext& ctx) {
   auto& graph = ctx.graph;
   std::vector<uint32_t> toRemove;
 
+  // A GAP_FILL function goes when its start lies in another function's blocks: any other function that is no GAP_FILL, or
+  // a GAP_FILL one before it. Asked block by block over the sorted starts, not every start against every function (a game
+  // with 127,000 functions took a quarter of an hour here); the same functions go.
+  std::vector<uint32_t> starts;
   for (const auto& [addr, node] : graph.functions()) {
-    if (node->authority() != FunctionAuthority::GAP_FILL)
-      continue;
-
-    for (const auto& [otherAddr, otherNode] : graph.functions()) {
-      if (otherAddr == addr)
-        continue;
-      if (!otherNode->containsAddress(addr))
-        continue;
-
-      // This GAP_FILL is inside another function's blocks
-      if (otherNode->authority() != FunctionAuthority::GAP_FILL) {
-        // Absorbed by higher authority - remove
-        toRemove.push_back(addr);
-        break;
-      } else if (otherAddr < addr) {
-        // Both GAP_FILL, other has lower address - it survives
-        toRemove.push_back(addr);
-        break;
-      }
-    }
+    if (node->authority() == FunctionAuthority::GAP_FILL)
+      starts.push_back(addr);
   }
+  std::sort(starts.begin(), starts.end());
+  std::unordered_set<uint32_t> absorbed;
+  for (const auto& [otherAddr, otherNode] : graph.functions()) {
+    const bool gap = otherNode->authority() == FunctionAuthority::GAP_FILL;
+    // As containsAddress: within the function's bounds, and in one of its blocks when it has any.
+    const uint64_t first = otherNode->base(), last = first + otherNode->size();
+    const auto look = [&](uint64_t from, uint64_t to) {
+      from = std::max(from, first);
+      to = std::min(to, last);
+      for (auto it = std::lower_bound(starts.begin(), starts.end(), from); it != starts.end() && *it < to; ++it) {
+        if (*it != otherAddr && (!gap || otherAddr < *it))
+          absorbed.insert(*it);
+      }
+    };
+    if (otherNode->blocks().empty())
+      look(first, last);
+    for (const auto& block : otherNode->blocks())
+      look(block.base, uint64_t(block.base) + block.size);
+  }
+  toRemove.assign(absorbed.begin(), absorbed.end());
 
   for (uint32_t addr : toRemove) {
     graph.removeFunction(addr);

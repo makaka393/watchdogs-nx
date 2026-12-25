@@ -166,7 +166,7 @@ def analysis(gen, image, abi_indirect=False):
     # A named function the sources name by its address (a toml hook, a native) is hooked as well.
     hooked |= {name for name, addr in named.items()
                if any(reason.startswith('named in') for reason in taken.get(addr, ()))}
-    parsed = {addr: lds.parse_function(lines) for addr, (_, lines) in bodies.items()}
+    parsed = lds.parse_all(bodies)
     for addr, (_, lines) in bodies.items():
         chunks = chunks_of(lines)
         fix_named_calls(parsed[addr], chunks, named, hooked)
@@ -268,7 +268,7 @@ def analysis(gen, image, abi_indirect=False):
     work = set(addr for addr in parsed if live_out[addr] != ALL)
     while work:
         addr = work.pop()
-        if live_out[addr] == ALL:
+        if live_out.setdefault(addr, ALL) == ALL:  # lego-movie-nx: a callee without a parsed body keeps everything
             continue
         new = live_out[addr]
         for caller, out_a, out_t in sites.get(addr, ()):

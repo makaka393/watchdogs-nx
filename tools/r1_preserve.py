@@ -175,8 +175,9 @@ def main():
     bodies = dcd.all_functions(a.gen, named)
     names = {v: k for k, v in named.items()}
     parsed = {}
+    all_nodes = lds.parse_all(bodies)
     for addr, (path, lines) in bodies.items():
-        nodes = lds.parse_function(lines)
+        nodes = all_nodes[addr]
         chunks = dcd.chunks_of(lines)
         dcd.fix_named_calls(nodes, chunks, named, hooked_named)
         parsed[addr] = (nodes, instructions(lines), chunks, any('ppc_setjmp' in l or 'longjmp' in l for l in lines))

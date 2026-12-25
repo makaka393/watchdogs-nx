@@ -309,7 +309,7 @@ def main():
     starts = set(bodies)
     taken = lds.address_taken(a.gen, a.image, starts, bodies)
     _ns['MID_ASM_HOOKS'] = lds.load_mid_asm_hooks(a.gen)  # (the copied parser reads its own namespace's)
-    parsed = {addr: parse_function(lines) for addr, (_, lines) in bodies.items()}
+    parsed = lds.parse_all(bodies, parse_function)
     for addr, (_, lines) in bodies.items():
         dcd.fix_named_calls(parsed[addr], dcd.chunks_of(lines), named, hooked_named)
     # Stage 1c/1d's guard rail: an indirect call or jump whose target is a constant built in the same straight-line run
@@ -515,7 +515,7 @@ def main():
     work = set(addr for addr in parsed if live_out[addr] != ALL)
     while work:
         addr = work.pop()
-        if live_out[addr] == ALL:
+        if live_out.setdefault(addr, ALL) == ALL:  # lego-movie-nx: a callee without a parsed body keeps everything
             continue
         new = live_out[addr]
         for caller, out_a, out_t in sites.get(addr, ()):

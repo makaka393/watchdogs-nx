@@ -193,8 +193,9 @@ def main():
     names = {v: k for k, v in named.items()}
     parsed = {}
     plain = []
+    all_nodes = lds.parse_all(bodies)
     for addr, (path, lines) in bodies.items():
-        nodes = lds.parse_function(lines)
+        nodes = all_nodes[addr]
         chunks = dcd.chunks_of(lines)
         dcd.fix_named_calls(nodes, chunks, named, hooked)
         parsed[addr] = (nodes, instructions(lines), chunks)

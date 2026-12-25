@@ -57,6 +57,11 @@ void RexSwitchPerfToggleAb(void);
 // blur-nx (2026-11-18): the menu's colour and font, both at once (the font: the atlas made again between frames).
 REXCVAR_DEFINE_STRING(menu_color, "Green", "UI",
                       "The game menu's colour: Green, Yellow, Red, Blue, Purple, Pink, Orange, White or Rainbow");
+// lego-movie-nx: Ryujinx without a firmware has no shared fonts and stops at the first request for one.
+REXCVAR_DEFINE_BOOL(switch_system_fonts, true, "Menu",
+                    "Switch: the console's shared fonts in the game menu (and for the glyphs another menu_font lacks). false: "
+                    "the built-in font only, for an emulator without a firmware")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_STRING(menu_font, "System", "UI",
                       "The game menu's font: System (the console's own), Pixel (the debug overlay's ProggyTiny), "
                       "Roboto, Karla or Cousine. The menu changes it at once (the ImGui drawer's RequestFontRebuild)");
@@ -679,8 +684,10 @@ void AddGameMenuFonts(ImFontAtlas* atlas) {
     sizes[0] = 20.0f, sizes[1] = 30.0f, sizes[2] = 17.0f, sizes[3] = 25.0f;
   }
 #if REX_PLATFORM_SWITCH
-  plInitialize(0 /* PlServiceType_User */);  // for the shared fonts (System, and the merged ones)
-  if (!data) {  // System (the default): the console's shared font
+  const bool system_fonts = REXCVAR_GET(switch_system_fonts);
+  if (system_fonts)
+    plInitialize(0 /* PlServiceType_User */);  // for the shared fonts (System, and the merged ones)
+  if (!data && system_fonts) {  // System (the default): the console's shared font
     BlurPlFontData font{};
     if (plGetSharedFontByType(&font, 0 /* PlSharedFontType_Standard */) == 0 && font.address && font.size) {
       data = font.address;
@@ -700,6 +707,8 @@ void AddGameMenuFonts(ImFontAtlas* atlas) {
     ImFont* f = atlas->AddFontFromMemoryTTF(bytes, size, px, &config, kRanges);
 #if REX_PLATFORM_SWITCH
     for (int type : {0 /* Standard */, 4 /* KO */, 1 /* ChineseSimplified */, 3 /* ChineseTraditional */}) {
+      if (!system_fonts)
+        break;
       BlurPlFontData shared{};
       if (plGetSharedFontByType(&shared, type) != 0 || !shared.address || !shared.size || shared.address == data)
         continue;

@@ -354,6 +354,49 @@ def parse_function(lines):
     return nodes
 
 
+_PART = None  # parse_all's: (the parser, the addresses, the bodies), for the processes it forks
+
+
+def _slots(cls):
+    """Every slot of a node class, its bases' too (reg_liveness.py's NodeX adds two to Node's)."""
+    return tuple(s for c in reversed(cls.__mro__) for s in getattr(c, '__slots__', ()))
+
+
+def _parse_part(span):
+    parse, keys, bodies = _PART
+    slots = _slots(parse.__globals__['Node'])
+    return [[tuple(getattr(n, s) for s in slots) for n in parse(bodies[k][1])] for k in keys[span[0]:span[1]]]
+
+
+def parse_all(bodies, parse=None):
+    """{address: parse(its lines)} for all of functions()' bodies, in their order; with RENUT_POST_JOBS=N (tools/post_codegen.py)
+    in N processes: 169,000 functions took four minutes in one, in each of the five tools that parse them all."""
+    global _PART
+    parse = parse or parse_function
+    jobs = int(os.environ.get('RENUT_POST_JOBS', '1') or 1)
+    if jobs <= 1 or len(bodies) < 4000 or os.name == 'nt':
+        return {addr: parse(lines) for addr, (_, lines) in bodies.items()}
+    import multiprocessing
+    cls = parse.__globals__['Node']
+    slots = _slots(cls)
+    keys = list(bodies)
+    _PART = (parse, keys, bodies)
+    out = {}
+    with multiprocessing.get_context('fork').Pool(jobs) as pool:
+        spans = [(k, k + 1000) for k in range(0, len(keys), 1000)]
+        for (first, _), part in zip(spans, pool.imap(_parse_part, spans)):
+            for addr, values in zip(keys[first:first + 1000], part):
+                nodes = []
+                for v in values:
+                    n = cls.__new__(cls)
+                    for s, x in zip(slots, v):
+                        setattr(n, s, x)
+                    nodes.append(n)
+                out[addr] = nodes
+    _PART = None
+    return out
+
+
 def functions(gen):
     """address -> (file, list of body lines) for every function of the tree."""
     out = {}
@@ -406,6 +449,10 @@ HAND_LIST = os.path.normcase(os.path.join(ROOT, 'app', 'src', 'cpu', 'hot', 'han
 TOML_NONCALLING_ARRAYS = ('non_volatile_as_local_exclude', 'non_argument_as_local_keep', 'non_volatile_as_local_keep')
 
 
+NOT_CODE = re.compile(r'''//[^\n]*|/\*(?:.*?\*/|.*\Z)|"(?:\\.|[^"\\\n])*(?:"|\n|\\?\Z)|'''
+                      r'''(?<![^\W_])'(?:\\.|[^'\\\n])*(?:'|\n|\\?\Z)''', re.S)
+
+
 def calling_text(path, text):
     """ssasr-nx (loads batch M3): `text` with the mentions that cannot call blanked (same length): a toml's code
     generator keep / exclude arrays; C++ comments, string and character literals and kNative_<address> names;
@@ -451,28 +498,10 @@ def calling_text(path, text):
         return s
     if not path.endswith(('.cpp', '.h', '.hpp', '.inc', '.c')):
         return text
-    out = []
-    i, n = 0, len(text)
-    while i < n:
-        c = text[i]
-        if text.startswith('//', i):
-            j = text.find('\n', i)
-            j = n if j < 0 else j
-        elif text.startswith('/*', i):
-            j = text.find('*/', i + 2)
-            j = n if j < 0 else j + 2
-        elif c in '"\'' and not (c == '\'' and i > 0 and text[i - 1].isalnum()):  # (not a digit separator: 0x8200'0000)
-            j = i + 1
-            while j < n and text[j] != c and text[j] != '\n':
-                j += 2 if text[j] == '\\' else 1
-            j = min(n, j + 1)
-        else:
-            out.append(c)
-            i += 1
-            continue
-        out.append(re.sub(r'[^\n]', ' ', text[i:j]))
-        i = j
-    return re.sub(r'\bkNative_[0-9A-Fa-f]{8}\b', lambda m: ' ' * len(m.group(0)), ''.join(out))
+    # (One regular expression: the loop over every character it was took minutes for the port's sources, in each tool that
+    # asks. A quote after a letter or digit is a digit separator: 0x8200'0000.)
+    text = NOT_CODE.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), text)
+    return re.sub(r'\bkNative_[0-9A-Fa-f]{8}\b', lambda m: ' ' * len(m.group(0)), text)
 # sasrt-nx (2026-11-11, port 74; its idea 37): every function's LiveOut, for tools/localize_native.py (a copy writes back
 # at a return only the volatile registers a caller can read).
 LIVE_OUT_JSON = os.path.join(ROOT, 'out', 'leaf_live_out.json')
@@ -645,7 +674,7 @@ def main():
     taken = address_taken(a.gen, a.image, starts, bodies)
     # banjo-nx (2026-10-15): gotos to tools/loop_locals.py's border stubs are followed to their real target first
     # (dead_ctx_defs.resolve_stubs): parse_function took them for edges to the instruction after the stubs.
-    parsed = {addr: parse_function(lines) for addr, (_, lines) in bodies.items()}
+    parsed = parse_all(bodies)
     for addr, (_, lines) in bodies.items():
         dcd.fix_named_calls(parsed[addr], dcd.chunks_of(lines), named, hooked_named)
     # A call through the hook of a hand-written native (SASRT_HOT_HOOK_NATIVE: memcpy, memset, memmove, the Direct3D
@@ -782,7 +811,8 @@ def main():
     work = set(addr for addr in parsed if live_out[addr] != ALL)
     while work:
         addr = work.pop()
-        if live_out[addr] == ALL:
+        # lego-movie-nx: a callee with no parsed body (an import thunk a tail call reaches) keeps everything.
+        if live_out.setdefault(addr, ALL) == ALL:
             continue
         new = live_out[addr]
         for caller, out_a, out_t in sites.get(addr, ()):

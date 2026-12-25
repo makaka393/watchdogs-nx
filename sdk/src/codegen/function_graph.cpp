@@ -36,6 +36,11 @@ using rex::memory::load_and_swap;
 
 namespace rex::codegen {
 
+// The functions (by their start) ever given an unresolved jump to an address: notifyFunctionAdded asks these alone, not
+// every function there is (with 127,000 functions each one added walked all the others: a quarter of an hour a phase).
+// An entry may be stale (the jump resolved since, the function replaced or removed): the look below settles it.
+static std::unordered_map<uint32_t, std::vector<uint32_t>> g_unresolvedBy;
+
 //=============================================================================
 // Utility
 //=============================================================================
@@ -195,6 +200,9 @@ void FunctionNode::addJumpTable(JumpTable jt) {
 void FunctionNode::addUnresolvedJump(uint32_t site, uint32_t target, bool isCall,
                                      bool conditional) {
   unresolvedJumps_.push_back({site, target, isCall, conditional});
+  auto& by = g_unresolvedBy[target];
+  if (by.empty() || by.back() != base_)
+    by.push_back(base_);
 }
 
 void FunctionNode::removeUnresolvedJump(uint32_t site) {
@@ -1322,10 +1330,13 @@ TargetKind FunctionGraph::classifyTarget(uint32_t target, uint32_t callerAddr,
 }
 
 void FunctionGraph::notifyFunctionAdded(FunctionNode* newFunction) {
-  for (auto& [base, node] : functions_) {
-    if (node.get() != newFunction && node->isPending()) {
-      node->tryResolveAgainst(newFunction);
-    }
+  const auto found = g_unresolvedBy.find(newFunction->base());
+  if (found == g_unresolvedBy.end())
+    return;
+  for (const uint32_t base : found->second) {
+    const auto it = functions_.find(base);
+    if (it != functions_.end() && it->second.get() != newFunction && it->second->isPending())
+      it->second->tryResolveAgainst(newFunction);
   }
 }
 

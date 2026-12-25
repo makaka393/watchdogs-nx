@@ -784,6 +784,33 @@ def res_copies(pipelines, odd_heights=False):
     return out
 
 
+def low_copies(pipelines):
+    """legomovie (--low-copies): a list recorded at 720 lines, as lower internal heights draw it, for dynamic resolution
+    (the reverse of res_copies). At 720 every target is 1x: bit 31 of 926 is set and a fetch of a target is at code 0
+    (nibble 8 of 1350-1355). Drawn into a scaled target the bit is clear, and the fetches of targets that scale are at
+    code 4 (nibble C). Which of a draw's targets scale is not in the list (the post-processing buffers and shadow maps
+    do not), so with up to four such fetches every choice is made, with more none and all. Compared with a recorded
+    540-line run of The LEGO Movie's title screen: 95 of its 120 new pipelines are these."""
+    out = []
+    for h, sp in pipelines:
+        if h[1] == '0' * 16 or not sp.get(926, 0) >> 31:
+            continue
+        at = [(k, n) for k in range(1350, 1356) for n in range(8) if (sp.get(k, 0) >> (4 * n)) & 15 == 8]
+        # one texture's words of the 2D, 3D and cube kinds (1350 + 2d + r // 8) change together
+        fetches = sorted({((k - 1350) % 2, n) for k, n in at})
+        choices = range(1 << len(fetches)) if len(fetches) <= 4 else (0, (1 << len(fetches)) - 1)
+        for choice in choices:
+            s = dict(sp)
+            s[926] &= 0x7FFFFFFF
+            if not s[926]:
+                del s[926]
+            for k, n in at:
+                if choice >> fetches.index(((k - 1350) % 2, n)) & 1:
+                    s[k] |= 0xC << (4 * n)
+            out.append((h, s))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     # ssasr-nx (2026-12-01; the user: "build the prediction"): the variants a mode switch makes. The first internal
@@ -812,6 +839,8 @@ def main():
                     help="only the shipped configuration's variants (no A/B halves, no configuration alternates)")
     ap.add_argument('--res-copies', action='store_true',
                     help='each pipeline with a fetch at scale code 4 or 6 also as 720 and 1080 lines draw it')
+    ap.add_argument('--low-copies', action='store_true',
+                    help='each pipeline recorded at 720 lines also as lower heights draw it (before --code-copy)')
     ap.add_argument('--res-odd-heights', action='store_true',
                     help="with --res-copies: also with the scaled fetches' texel step bits (1401 / 1402) cleared")
     ap.add_argument('--generic', action='store_true',
@@ -920,6 +949,10 @@ def main():
         pipelines += [(h, {**sp, 975: 0}) for h, sp in list(pipelines) if h[1] != '0' * 16 and 975 not in sp]
     if a.game_precision_924:
         pipelines += [(h, {**sp, 924: 1}) for h, sp in list(pipelines) if h[1] != '0' * 16 and 924 not in sp]
+    if a.low_copies:  # legomovie: see low_copies
+        added = low_copies(pipelines)
+        pipelines += added
+        print(f'deko3d_variant_cache: --low-copies: {len(added)} pipelines as heights under 720 draw them')
     for pair in a.code_copy:  # ssasr-nx (2026-12-01): see --code-copy
         src, dst = (int(x) for x in pair.split(':'))
         added = []

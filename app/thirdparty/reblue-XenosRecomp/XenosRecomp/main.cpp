@@ -15,7 +15,32 @@ static std::atomic<size_t> indexedLiteralShaders{0};  // vivapinata-nx: shaders 
 #endif
 
 #include <mutex>
+#include <thread>
 #include <vector>
+
+// lego-movie-nx: libstdc++ runs std::execution::par_unseq over a map's iterators on one thread (its parallel back end
+// wants random access), so a Linux host gets a thread pool.
+template <typename Map, typename F>
+static void forEachShader(Map& map, F&& f)
+{
+#if defined(__GLIBCXX__)
+    std::vector<typename Map::value_type*> items;
+    items.reserve(map.size());
+    for (auto& entry : map)
+        items.push_back(&entry);
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> pool;
+    for (unsigned t = std::max(1u, std::thread::hardware_concurrency()); t != 0; --t)
+        pool.emplace_back([&] {
+            for (size_t i; (i = next.fetch_add(1)) < items.size();)
+                f(*items[i]);
+        });
+    for (auto& t : pool)
+        t.join();
+#else
+    std::for_each(std::execution::par_unseq, map.begin(), map.end(), f);
+#endif
+}
 
 static std::unique_ptr<uint8_t[]> readAllBytes(const char* filePath, size_t& fileSize)
 {
@@ -259,7 +284,7 @@ int main(int argc, char** argv)
 
         std::atomic<uint32_t> progress = 0;
 
-        std::for_each(std::execution::par_unseq, shaders.begin(), shaders.end(), [&](auto& hashShaderPair)
+        forEachShader(shaders, [&](auto& hashShaderPair)
             {
                 auto& shader = hashShaderPair.second;
                 const XXH64_hash_t hash = hashShaderPair.first;

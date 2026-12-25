@@ -33,6 +33,8 @@ import sys
 import time
 
 TOOL = 'C:/devkitPro/devkitA64/bin/aarch64-none-elf-gcov-tool.exe'
+if os.name != 'nt':
+    TOOL = os.path.join(os.environ.get('DEVKITPRO', '/opt/devkitpro'), 'devkitA64/bin/aarch64-none-elf-gcov-tool')
 
 
 def main():
