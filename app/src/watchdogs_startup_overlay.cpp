@@ -602,6 +602,12 @@ void WatchDogsStartupDialog::InstallWorker() {
 }
 
 void WatchDogsStartupDialog::EnterIntroStage() {
+  // Without a picture of its own (app/assets/startup.png, not in the repository) there is nothing to wait for: the card
+  // of startup_card.cpp is shown over the loading instead.
+  if (watchdogs_assets::kWatchDogsStartupPngSize == 0) {
+    FinishAndResume();
+    return;
+  }
   intro_timer_started_ = false;
   stage_ = Stage::kIntro;
 }

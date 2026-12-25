@@ -30,6 +30,7 @@
 #include "shader_prep_screen.h"  // S4ep2-XBLA-nx: the "Preparing shaders" screen (s4ep2_prepare_shaders_list)
 #include "me/me_native_system.h"
 #include "watchdogs_startup_overlay.h"
+#include "startup_card.h"
 
 namespace watchdogs {
 void RegisterExtraThunks(rex::runtime::FunctionDispatcher* fd);
@@ -182,6 +183,7 @@ public:
                                                             [this] { return immediate_drawer(); });
         startup_dialog_ = std::make_unique<watchdogs::WatchDogsStartupDialog>(
             drawer, [this] { return immediate_drawer(); });
+        startup_card_ = watchdogs::MakeStartupCard(drawer, [this] { return immediate_drawer(); });
 #if !REX_PLATFORM_SWITCH
         path_wizard_ = new PathSetupWizard(drawer);
         drawer->AddDialog(path_wizard_);
@@ -370,6 +372,7 @@ public:
             startup_dialog_->Stop();
             startup_dialog_.reset();
         }
+        startup_card_.reset();
         game_menu_.reset();
         profiler_dialog_.reset();
         fps_dialog_.reset();
@@ -553,8 +556,9 @@ public:
         startup_dialog_->Begin(
             resolved,
             [this, resume](rex::PathConfig final_paths) {
-                app_context().CallInUIThreadDeferred([resume, final_paths = std::move(final_paths)]() mutable {
+                app_context().CallInUIThreadDeferred([this, resume, final_paths = std::move(final_paths)]() mutable {
                     renut::dlc::SetUserDataRoot(final_paths.user_data_root);
+                    if (startup_card_) startup_card_->Begin();  // the game goes on loading behind it
                     resume(std::move(final_paths));
                 });
             },
@@ -668,6 +672,7 @@ private:
     std::unique_ptr<ProfilerOverlayDialog> profiler_dialog_;
     std::unique_ptr<blur::GameMenuDialog> game_menu_;  // blur-nx (2026-11-18)
     std::unique_ptr<watchdogs::WatchDogsStartupDialog> startup_dialog_;
+    std::unique_ptr<watchdogs::StartupCard> startup_card_;
     std::thread census_reporter_;  // port 395 (Gears-NX): the census under the emulated GPU (OnPostSetup)
     std::thread apm_thread_;       // port 395 (Gears-NX): the handheld GPU profile (OnPreSetup)
     std::atomic<bool> census_stop_{false};

@@ -308,6 +308,7 @@ set(RENUT_SOURCES
     # PNG captures of the presented game image (nfsmw_captura_cada_s), from nfsmw-nx: for testing.
     src/native/nfsmw_nativo_captura.cpp
     src/watchdogs_startup_overlay.cpp
+    src/startup_card.cpp
     src/watchdogs_thunks.cpp
     generated/watchdogs_embedded_assets.cpp
 )
@@ -1014,6 +1015,26 @@ if(REXGLUE_PLATFORM_SWITCH)
         endif()
         message(STATUS "banjo: Switch LTO (${BANJO_SWITCH_LTO_JOBS} jobs)")
     endif()
+    # A build with a profile and without LTO (the instrumented one, or BANJO_PGO=use) gets the LTO build's other compile
+    # options too: a function's profile is taken only where both builds see the same blocks.
+    if(BANJO_PGO AND NOT BANJO_SWITCH_LTO)
+        foreach(target ${_banjo_opt_targets} ${_banjo_sdk_opt_targets})
+            if(TARGET ${target})
+                target_compile_definitions(${target} PRIVATE XXH_FORCE_MEMORY_ACCESS=0)
+            endif()
+        endforeach()
+        foreach(target banjo_renut_gpu plume o1heap mspack renut_xxhash renut_zstd renut_smolv rexblockcodecs
+                rexruntime rexaudio libavcodec libavutil rexcore rexfilesystem)
+            if(TARGET ${target})
+                target_compile_options(${target} PRIVATE
+                    "$<$<COMPILE_LANGUAGE:C,CXX>:-fno-math-errno;-fno-trapping-math;-fomit-frame-pointer>")
+            endif()
+        endforeach()
+        if(_banjo_sdk_no_lto)
+            set_property(SOURCE ${_banjo_sdk_no_lto} TARGET_DIRECTORY rexcore rexui APPEND PROPERTY COMPILE_OPTIONS
+                         -fno-omit-frame-pointer)
+        endif()
+    endif()
     get_filename_component(_banjo_pgo_dir "${_banjo_pgo_profile}" ABSOLUTE)
     file(TO_NATIVE_PATH "${_banjo_pgo_dir}" _banjo_pgo_dir)
     file(TO_NATIVE_PATH "${CMAKE_BINARY_DIR}" _banjo_pgo_prefix)
@@ -1235,6 +1256,11 @@ if(REXGLUE_PLATFORM_SWITCH)
                      "${CMAKE_CURRENT_SOURCE_DIR}/watchdogs_switch_defaults.toml"
                      "${CMAKE_CURRENT_SOURCE_DIR}/watchdogs_switch.toml")
     endif()
+    # The start-up card (src/startup_card.cpp): its pictures are embedded by the assembler.
+    file(GLOB STARTUP_CARD_PICTURES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/splash/marea_*.jpg")
+    set_source_files_properties(src/startup_card.cpp PROPERTIES
+        COMPILE_DEFINITIONS "STARTUP_CARD_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/splash\""
+        OBJECT_DEPENDS "${STARTUP_CARD_PICTURES}")
     set(RENUT_ICON "${CMAKE_CURRENT_SOURCE_DIR}/../tools/switch/icon/watchdogs_icon.jpg")
     set(RENUT_ICON_ARG)
     if(EXISTS "${RENUT_ICON}")
@@ -1242,8 +1268,8 @@ if(REXGLUE_PLATFORM_SWITCH)
     endif()
     rexglue_switch_add_nro(renut
         NAME "${RENUT_GAME_NAME}"  # port 193: set once, above
-        AUTHOR "Bánh Mì"
-        VERSION "1.0.1"
+        AUTHOR "Bánh Mì, makaka393"
+        VERSION "1.1.0"
         ${RENUT_ICON_ARG})
 endif()
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Embed installer.png and startup.png into C++ source/header arrays."""
+"""Embed installer.png and startup.png into C++ source/header arrays: the installer's background and a picture at the start.
+They are not in the repository; one that is not there becomes an empty array, and the port does without it."""
 import os
-import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS = [
@@ -13,10 +13,6 @@ OUT_CPP = os.path.join(ROOT, "app", "generated", "watchdogs_embedded_assets.cpp"
 
 
 def main():
-    for name, path in ASSETS:
-        if not os.path.isfile(path):
-            sys.exit(f"Missing required asset: {path}")
-
     os.makedirs(os.path.dirname(OUT_H), exist_ok=True)
     with open(OUT_H, "w", encoding="utf-8", newline="\n") as hf:
         hf.write("#pragma once\n\n#include <cstddef>\n#include <cstdint>\n\nnamespace watchdogs_assets {\n\n")
@@ -28,6 +24,10 @@ def main():
     with open(OUT_CPP, "w", encoding="utf-8", newline="\n") as cf:
         cf.write('#include "watchdogs_embedded_assets.h"\n\nnamespace watchdogs_assets {\n\n')
         for sym, path in ASSETS:
+            if not os.path.isfile(path):
+                print(f"{os.path.basename(path)}: not there, left out")
+                cf.write(f"const size_t {sym}Size = 0;\nconst uint8_t {sym}[1] = {{0}};\n\n")
+                continue
             data = open(path, "rb").read()
             cf.write(f"const size_t {sym}Size = {len(data)};\n")
             cf.write(f"const uint8_t {sym}[{len(data)}] = {{\n")
