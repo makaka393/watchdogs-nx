@@ -61,6 +61,12 @@ extern "C" {
 // Credits for most of this code goes to:
 // https://github.com/koolkdev/libertyv/blob/master/libav_wrapper/xma2dec.c
 
+// The base's port 775 (2026-12-14, from edge_of_time_nx 1.0.0): context.h, UpdateContextWord and PublishDecodeProgress.
+REXCVAR_DEFINE_BOOL(xma_context_word_updates, true, "Audio",
+                    "XMA: the game's calls and the decoder change only their own fields of a sound's context, each word "
+                    "at once. false: all 64 bytes read, changed and written back, as before (a change the other side "
+                    "made in between undone: a played buffer offered again, a read offset lost)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(audio_dump_xma_s, 0, "Audio",
                      "Diagnostic: seconds of each XMA context that are saved to "
                      "xma_<context>_frames/output_<hz>.wav next to the executable; 0 = none");
@@ -345,6 +351,11 @@ void ResetDumpXma(uint32_t context) {
 }  // namespace
 
 namespace rex::audio {
+
+bool ContextWordUpdates() {  // port 775 (context.h)
+  static const bool on = REXCVAR_GET(xma_context_word_updates);
+  return on;
+}
 
 using stream::BitStream;
 
@@ -1691,6 +1702,10 @@ kPacketInfo XmaContext::GetPacketInfo(uint8_t* packet, uint32_t frame_offset) {
 
 void XmaContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
                                     const XMA_CONTEXT_DATA& initial_data, uint8_t* context_ptr) {
+  if (ContextWordUpdates()) {  // port 775
+    PublishDecodeProgress(context_ptr, initial_data, data);
+    return;
+  }
   XMA_CONTEXT_DATA fresh(context_ptr);
 
   fresh.loop_count = data.loop_count;

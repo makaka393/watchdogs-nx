@@ -72,6 +72,11 @@ if(CMAKE_HOST_WIN32)
 else()
     # The Linux binary finds libdxcompiler next to it.
     set(RENUT_DXC env "LD_LIBRARY_PATH=${RENUT_XENOS_RECOMP_DIR}/thirdparty/dxc-bin/lib/x64" "${RENUT_DXC_BIN_DIR}/dxc-linux")
+    # lego-movie-nx: the vendored Linux binary is not in the tree; the host's own dxc (Arch directx-shader-compiler).
+    find_program(RENUT_HOST_DXC dxc)
+    if(NOT EXISTS "${RENUT_DXC_BIN_DIR}/dxc-linux" AND RENUT_HOST_DXC)
+        set(RENUT_DXC "${RENUT_HOST_DXC}")
+    endif()
 endif()
 
 # renut_host_shader(<target> <stem> <profile>) compiles gpu/shaders/host/<stem>.hlsl

@@ -30,6 +30,10 @@
 #else
 #include <rex/input/sdl/sdl_input_driver.h>
 #endif
+#include <memory>
+#include <mutex>
+#include <cstdio>
+#include <rex/filesystem.h>
 #include <rex/input/state_merge.h>
 #include <rex/input/xinput/xinput_input_driver.h>
 #include <rex/logging.h>
@@ -42,6 +46,9 @@ REXCVAR_DEFINE_STRING(input_backend, "sdl", "Input", "Input backend: sdl, xinput
     .allowed({"sdl", "xinput"});
 #endif
 
+#if REX_PLATFORM_SWITCH
+extern void (*rex_switch_capture_combo)();  // switch/switch_input_driver.cpp: L3 + R3, a frame capture
+#endif
 REXCVAR_DEFINE_BOOL(guide_button, false, "Input", "Enable guide button pass-through");
 REXCVAR_DEFINE_STRING(input_script, "", "Input",
                       "Test automation: button presses for user 0 as 'seconds:button,...' counted from the first input "
@@ -52,6 +59,12 @@ REXCVAR_DEFINE_STRING(input_script, "", "Input",
                       "the first at or after its time (at most 2 s): never missed, never carried into the next "
                       "screen (pgr3-nx). While set, user 0 always has a pad "
                       "connected (works minimized, with no controller)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// lego-movie-nx (2026-12-24): a test run steered while it runs (tools/run_ryujinx.sh, tools/emu_press.sh).
+REXCVAR_DEFINE_STRING(input_script_live, "", "Input",
+                      "Test automation: a file beside the executable, read again every 100 ms. When its text changes, its "
+                      "presses, written as input_script's, are made with their seconds counted from that moment. While set, "
+                      "user 0 always has a pad connected")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(input_script_sticks, 0, "Input",
                      "Test automation with input_script (banjo-nx 2026-10-23): from this many seconds after the first "
@@ -506,12 +519,58 @@ bool ScriptedStickPushes(X_INPUT_GAMEPAD& pad, const std::vector<ScriptedPress>&
   }
   return any;
 }
+// lego-movie-nx (2026-12-24, input_script_live): the file's presses, timed from when it was last changed; null: off.
+std::shared_ptr<const std::vector<ScriptedPress>> LiveScript() {
+  static const std::string name = REXCVAR_GET(input_script_live);
+  if (name.empty()) return nullptr;
+  static const std::string path = (rex::filesystem::GetExecutableFolder() / name).string();
+  static std::mutex mutex;
+  static std::string last;
+  static double next_look = 0.0;
+  static auto presses = std::make_shared<const std::vector<ScriptedPress>>();
+  std::lock_guard<std::mutex> lock(mutex);
+  const double now = ScriptSeconds();
+  if (now >= next_look) {
+    next_look = now + 0.1;
+    std::string text;
+    if (FILE* f = std::fopen(path.c_str(), "rb")) {
+      char buffer[16384];
+      text.assign(buffer, std::fread(buffer, 1, sizeof(buffer), f));
+      std::fclose(f);
+    }
+    if (text != last && !text.empty()) {
+      last = text;
+      // (2026-12-25) A line "SET name=value" changes a setting instead (tools/emu_set.sh): the ones that may change while
+      // the game runs.
+      for (size_t at = text.find("SET "); at != std::string::npos; at = text.find("SET ")) {
+        const size_t end = std::min(text.find('\n', at), text.size());
+        const std::string line = text.substr(at + 4, end - at - 4);
+        text.erase(at, end - at);
+        const size_t eq = line.find('=');
+        if (eq != std::string::npos)
+          REXLOG_INFO("input_script_live: {} = '{}': {}", line.substr(0, eq), line.substr(eq + 1),
+                      rex::cvar::SetFlagByName(line.substr(0, eq), line.substr(eq + 1)) ? "set" : "refused");
+      }
+#if REX_PLATFORM_SWITCH
+      if (text.find("CAPTURE") != std::string::npos && rex_switch_capture_combo) rex_switch_capture_combo();
+#endif
+      std::vector<ScriptedPress> parsed = ParseInputScript(text);
+      for (ScriptedPress& press : parsed) press.at += now;
+      presses = std::make_shared<const std::vector<ScriptedPress>>(std::move(parsed));
+    }
+  }
+  return presses;
+}
+bool UserZeroScripted() {
+  static const bool live = !REXCVAR_GET(input_script_live).empty();
+  return live || !InputScript().empty();
+}
 }  // namespace
 
 X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
                                       X_INPUT_CAPABILITIES* out_caps) {
   SCOPE_profile_cpu_f("hid");
-  if (out_caps && ((user_index == 0 && !InputScript().empty()) ||
+  if (out_caps && ((user_index == 0 && UserZeroScripted()) ||
                    ScriptOtherConnected(user_index))) {  // input_script (_p2, _p3): a standard pad
     std::memset(out_caps, 0, sizeof(*out_caps));
     out_caps->type = 0x01;      // XINPUT_DEVTYPE_GAMEPAD
@@ -568,8 +627,10 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   // banjo-nx (2026-10-19, input latency): the late input delay (first read after a Swap) and the latency probe.
   rex::latency::BeforeInputRead();
   rex::latency::NoteInputRead();
-  if (user_index == 0 && !InputScript().empty()) {  // input_script: only the scripted presses
-    const uint16_t buttons = ScriptedButtons(InputScript(), true);
+  if (user_index == 0 && UserZeroScripted()) {  // input_script: only the scripted presses
+    const auto live = LiveScript();
+    const uint16_t buttons =
+        uint16_t(ScriptedButtons(InputScript(), true) | (live ? ScriptedButtons(*live, true) : 0));
     static uint32_t packet = 1;
     static uint16_t last = 0;
     if (buttons != last) {
@@ -582,7 +643,8 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
       out_state->gamepad.buttons = buttons;
       ScriptedSticks(out_state->gamepad);  // banjo-nx (2026-10-23)
       static bool was_pushed = false;
-      const bool pushed = ScriptedStickPushes(out_state->gamepad);
+      bool pushed = ScriptedStickPushes(out_state->gamepad);
+      if (live) pushed |= ScriptedStickPushes(out_state->gamepad, *live);
       if (REXCVAR_GET(input_script_sticks) > 0 || pushed || was_pushed)
         out_state->packet_number = ++packet;  // the sticks change at every read (and once more on release)
       was_pushed = pushed;
@@ -698,10 +760,11 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
 X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
                                    X_INPUT_KEYSTROKE* out_keystroke) {
   SCOPE_profile_cpu_f("hid");
-  if ((user_index == 0 || user_index == 0xFF) && !InputScript().empty()) {
+  if ((user_index == 0 || user_index == 0xFF) && UserZeroScripted()) {
     // input_script: menus read key events; one down / up event per change of the scripted buttons.
     static uint16_t reported = 0;
-    const uint16_t buttons = ScriptedButtons();
+    const auto live = LiveScript();
+    const uint16_t buttons = uint16_t(ScriptedButtons() | (live ? ScriptedButtons(*live) : 0));
     const uint16_t changed = uint16_t(buttons ^ reported);
     if (!changed) return X_ERROR_EMPTY;
     static const std::pair<uint16_t, uint16_t> kKeys[] = {

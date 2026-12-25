@@ -54,6 +54,11 @@ extern "C" uint32_t threadGetCurHandle(void);
 #include <rex/filesystem.h>
 #include <rex/logging.h>
 
+namespace renut::gpu {  // d3d/hooks/device.cpp: watchdogs_bench
+void WdBenchRenderFrame(double busy_ms, uint64_t draws_so_far);
+void WdBenchGpuFrame(double ms);
+}  // namespace renut::gpu
+
 // kameo-nx (2026-11-05): the latency test's clock, at the end of this file.
 void BanjoTlbTestTick();
 
@@ -1883,6 +1888,7 @@ WorkloadFrame g_workload_frame{};
 bool g_workload_on = false;
 
 void StatsRenderThreadFrame(double busy_ms) {
+  ::renut::gpu::WdBenchRenderFrame(busy_ms, g_ab_draws);  // watchdogs_bench (d3d/hooks/device.cpp)
   if (g_workload_on) {  // deadpool-nx (deadpool_switch_profiler_counters)
     const WorkloadFrame wf = g_workload_frame;
     g_workload_frame = {};
@@ -1930,6 +1936,7 @@ void StatsRenderThreadFrame(double busy_ms) {
 }
 
 void StatsGpuFrame(double ms) {
+  ::renut::gpu::WdBenchGpuFrame(ms);
   std::lock_guard lock(g_stats.mutex);
   ++g_stats.total.gpu_frames;
   g_stats.total.gpu_ms += ms;

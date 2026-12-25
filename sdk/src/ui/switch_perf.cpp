@@ -45,8 +45,11 @@
 #include <cstdio>
 #include <cstdlib>  // blur-nx (2026-11-16): strtol (switch_profile_stacks_ms)
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <typeinfo>
 #include <vector>
 
 #include <switch.h>
@@ -931,29 +934,31 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
   {
     static bool started = false;
     static bool has_clkrst = false;
-    static ClkrstSession sessions[3]{};
     static u64 cores_mask = 0;
     if (!started) {
       started = true;
       if (R_FAILED(svcGetInfo(&cores_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) {
         cores_mask = 0;
       }
-      if (R_SUCCEEDED(clkrstInitialize())) {
-        static const PcvModuleId modules[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
-        has_clkrst = true;
-        for (unsigned i = 0; i < 3; ++i) {
-          if (R_FAILED(clkrstOpenSession(&sessions[i], modules[i], 3))) {
-            has_clkrst = false;
-          }
-        }
-      }
     }
     u32 hz[3] = {0, 0, 0};
-    if (has_clkrst) {
+    if (R_SUCCEEDED(clkrstInitialize())) {
+      static const PcvModuleId modules[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
+      has_clkrst = true;
       for (unsigned i = 0; i < 3; ++i) {
-        clkrstGetClockRate(&sessions[i], &hz[i]);
+        static ClkrstSession session{};
+        if (R_SUCCEEDED(clkrstOpenSession(&session, modules[i], 3))) {
+          clkrstGetClockRate(&session, &hz[i]);
+          clkrstCloseSession(&session);
+        }
+        else {
+          has_clkrst = false;
+          break;
+        }
       }
+      clkrstExit();
     }
+    else has_clkrst = false;
     unsigned cores = 0;
     for (unsigned i = 0; i < 64; ++i) {
       cores += unsigned((cores_mask >> i) & 1);
@@ -962,20 +967,21 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
     // 70 degrees and Erista gets there before Mariko: without this, "it is slow" cannot be told apart
     // from "it is hot". On the OLED model the board sensor reads wrong, because it sits next to the
     // charging IC.
-    static bool ts_started = false;
     static bool has_ts = false;
-    static TsSession ts_soc{}, ts_board{};
-    if (!ts_started) {
-      ts_started = true;
-      if (R_SUCCEEDED(tsInitialize())) {
-        has_ts = R_SUCCEEDED(tsOpenSession(&ts_soc, TsDeviceCode_LocationExternal)) &&
-                 R_SUCCEEDED(tsOpenSession(&ts_board, TsDeviceCode_LocationInternal));
-      }
-    }
+    static TsSession ts{};
     float degrees_soc = 0.0f, degrees_board = 0.0f;
-    if (has_ts) {
-      tsSessionGetTemperature(&ts_soc, &degrees_soc);
-      tsSessionGetTemperature(&ts_board, &degrees_board);
+    if (R_SUCCEEDED(tsInitialize())) {
+      if (R_SUCCEEDED(tsOpenSession(&ts, TsDeviceCode_LocationExternal))) {
+        tsSessionGetTemperature(&ts, &degrees_soc);
+        tsSessionClose(&ts);
+        if (R_SUCCEEDED(tsOpenSession(&ts, TsDeviceCode_LocationInternal))) {
+          tsSessionGetTemperature(&ts, &degrees_board);
+          tsSessionClose(&ts);
+          has_ts = true;
+        }
+        else has_ts = false;
+      }
+      else has_ts = false;
     }
     std::fprintf(f,
                  "     clocks: CPU %.1f MHz, GPU %.1f MHz, memory %.1f MHz%s | process cores %u "
@@ -1895,6 +1901,50 @@ static __attribute__((noinline)) void RexAbortReport(Result res, u64 frame, u64 
              2000 + R_MODULE(res), R_DESCRIPTION(res));
   }
   RexSwitchCrashLog(reason, NULL, frame, pc);
+}
+
+/*
+ * Watch Dogs, 2026-12-25: every C++ exception thrown, with its type, its text and the callers, into rex_throw.log (and the
+ * debug output an emulator shows). One that nobody catches ends the program without a word about where it came from;
+ * one that is caught costs milliseconds. The first 48 a run. The callers: the words of the stack that follow a call
+ * instruction (the build has no frame pointers).
+ */
+NX_NORETURN void __real___cxa_throw(void* thrown, void* type, void (*destroy)(void*));
+NX_NORETURN void __wrap___cxa_throw(void* thrown, void* type, void (*destroy)(void*)) {
+  static std::atomic<u32> count{0};
+  if (type && count.fetch_add(1, std::memory_order_relaxed) < 48) {
+    const auto* const info = static_cast<const std::type_info*>(type);
+    void* object = thrown;
+    const char* text = info->__do_catch(&typeid(std::exception), &object, 1) && object
+                           ? static_cast<const std::exception*>(object)->what() : "";
+    static char line[1600];  // (under the lock below)
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+    int n = std::snprintf(line, sizeof(line), "[throw] %s: %.300s |", info->name(), text ? text : "");
+    const u64 base = reinterpret_cast<u64>(&_start);
+    MemoryInfo code{};
+    u32 page = 0;
+    const u64 code_end = R_SUCCEEDED(svcQueryMemory(&code, &page, base)) ? code.addr + code.size : base;  // the code alone
+    const u64* const sp = static_cast<const u64*>(__builtin_frame_address(0));
+    int callers = 0;
+    for (int i = 0; i < 700 && callers < 24 && n < int(sizeof(line)) - 24; ++i) {
+      const u64 w = sp[i];
+      if (w <= base || w >= code_end || (w & 3)) continue;
+      const u32 before = *reinterpret_cast<const u32*>(w - 4);
+      if ((before & 0xFC000000u) != 0x94000000u && (before & 0xFFFFFC1Fu) != 0xD63F0000u) continue;
+      n += std::snprintf(line + n, sizeof(line) - size_t(n), " +%" PRIx64, w - base);
+      ++callers;
+    }
+    n += std::snprintf(line + n, sizeof(line) - size_t(n), "\n");
+    svcOutputDebugString(line, u64(n));
+    char path[256];
+    std::snprintf(path, sizeof(path), "%srex_throw.log", RexSwitchLogDir());
+    if (std::FILE* f = std::fopen(path, "ab")) {
+      std::fwrite(line, 1, size_t(n), f);
+      std::fclose(f);
+    }
+  }
+  __real___cxa_throw(thrown, type, destroy);
 }
 
 NX_NORETURN void __wrap_diagAbortWithResult(Result res) {

@@ -298,6 +298,8 @@ enum DrawSwitchId : uint8_t {
   kDsRecordOpsInline,
   kDsZeroStreamOnce,
   kDsGiveBatchBig,
+  kDsPgr3ViewportSkip,  // port 783
+  kDsPgr3RingL2,        // port 783
   kDsCount,
   kDsTableOn = 191
 };

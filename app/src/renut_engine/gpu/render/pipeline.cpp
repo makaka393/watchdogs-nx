@@ -1,6 +1,7 @@
 /**
  * @file    gpu/render/pipeline.cpp
  */
+#include "renut_engine/gpu/render/zero_stream_rule.h"  // port 899
 #include "renut_engine/gpu/render/pipeline.h"
 #include "renut_engine/gpu/ultimate.h"  // port 44: PlainFetchesOn (sasrt_gpu_plain_fetches)
 
@@ -705,7 +706,15 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
                                    : plume::RenderInputSlotClassification::PER_VERTEX_DATA);
     }
   }
-  slots[slot_count++] = plume::RenderInputSlot(kZeroStreamSlot, 0);
+  // Port 899: the missing-input stream's slot is the one its elements name that no used stream has (from the elements, so
+  // a layout decoded from the pipeline list has it too).
+  uint32_t zero_slot = kZeroStreamSlot;
+  for (const plume::RenderInputElement &e : layout.input_elements)
+    if (e.slotIndex < kMaxVertexStreams && !layout.streams[e.slotIndex].used) {
+      zero_slot = e.slotIndex;
+      break;
+    }
+  slots[slot_count++] = plume::RenderInputSlot(zero_slot, 0);
   desc.inputSlots = slots;
   desc.inputSlotsCount = slot_count;
   desc.inputElements = layout.input_elements.data();
@@ -991,6 +1000,7 @@ bool DecodeRecord(const char *data, size_t size, Job &job) {
   // banjo-nx (2026-10-28, the heap): decoded into a fresh block, then the shared one for the same fields (JobLayoutFor).
   auto fresh = std::make_unique<JobLayout>();
   std::string bytes;
+  u32 used_mask = 0;
   const auto put = [&bytes](const void *p, size_t n) { bytes.append(static_cast<const char *>(p), n); };
   for (u32 s = 0; s < kMaxVertexStreams; ++s) {
     u8 used;
@@ -1001,7 +1011,10 @@ bool DecodeRecord(const char *data, size_t size, Job &job) {
     fresh->layout.streams[s].host_stride = stride;
     put(&used, sizeof(used));
     put(&stride, sizeof(stride));
+    used_mask |= u32(used != 0) << s;
   }
+  // A list written before port 899 has the missing-input stream on slot 16: on the slot a draw's own layout gives it now.
+  const u32 zero_slot = ZeroStreamSlotFor(used_mask, IsDeko3D(), banjo::renut_gpu::Deko3DZeroStreamSlotOn(), kZeroStreamSlot);
   u32 count;
   if (!r.Get(count) || count > 64)
     return false;
@@ -1017,6 +1030,8 @@ bool DecodeRecord(const char *data, size_t size, Job &job) {
         !r.Get(slot) || !r.Get(offset)) {
       return false;
     }
+    if (slot == kZeroStreamSlot)
+      slot = zero_slot;
     put(&length, sizeof(length));
     put(name.data(), length);
     for (const u32 v : {index, location, format, slot, offset})

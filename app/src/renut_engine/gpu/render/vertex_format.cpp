@@ -11,6 +11,8 @@
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
 #include "renut_engine/gpu/ultimate.h"
+#include "renut_engine/gpu/backend/backend.h"  // IsDeko3D
+#include "renut_engine/gpu/render/zero_stream_rule.h"  // port 899
 #include "shader_common.h"
 
 #if defined(__aarch64__)
@@ -838,6 +840,15 @@ HostVertexLayout BuildHostVertexLayout(const GuestVertexElement *elements, u32 c
     s.host_stride = offset;
   }
 
+  // Port 899 (ncaa14_deko3d_zero_stream_slot): deko3d has vertex buffers 0-15 only, so the missing-input stream's
+  // (0, 0, 0, 1) never reached its shaders from slot 16. There it takes the highest stream the layout leaves free.
+  layout.zero_slot = ZeroStreamSlotFor(layout.used_mask, IsDeko3D(), banjo::renut_gpu::Deko3DZeroStreamSlotOn(), kZeroStreamSlot);
+  if (layout.zero_slot != kZeroStreamSlot) {
+    static uint32_t logged = 0;
+    if (logged++ < 4)
+      RGPU_INFO("[renut] missing-input stream on vertex buffer {} (streams used {:04X}; ncaa14_deko3d_zero_stream_slot)",
+                layout.zero_slot, layout.used_mask);
+  }
   // D3D12 rejects a pipeline whose vertex shader reads an input the layout
   // lacks, and which inputs a shader reads is not known here, so every other
   // location reads zeros from a stride-0 stream.
@@ -857,7 +868,7 @@ HostVertexLayout BuildHostVertexLayout(const GuestVertexElement *elements, u32 c
                     [&](const plume::RenderInputElement &e) { return e.location == row.location; });
     if (!present) {
       layout.input_elements.emplace_back(UsageSemantic(row.usage), row.index, row.location,
-                                         plume::RenderFormat::R32G32B32A32_FLOAT, kZeroStreamSlot,
+                                         plume::RenderFormat::R32G32B32A32_FLOAT, layout.zero_slot,
                                          0);
     }
   }

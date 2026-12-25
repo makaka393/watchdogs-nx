@@ -973,6 +973,9 @@ struct Bound {
   // pipeline and framebuffer changes; D3D12 root descriptors are dropped with
   // the root signature, so they go with 'layout'.
   bool viewport_set = false;
+  // The base's port 783 (pgr3-nx, 2026-12-02): raised by every change of the viewport state below (SetViewport's, and each
+  // reset of viewport_set); never back to a number a draw kept (ResetBound). See pgr3_viewport_skip.
+  uint32_t viewport_serial = 1;
   plume::RenderViewport viewport;
   plume::RenderRect scissor;
   uint32_t viewport_count = 0;  // viewports and scissors set (SetViewport)
@@ -1083,12 +1086,14 @@ inline void SetViewport(plume::RenderCommandList *cmd, const plume::RenderViewpo
                                                                      viewport};
     cmd->setViewports(viewports, count);
     g_bound.viewport = viewport;
+    ++g_bound.viewport_serial;  // port 783
   }
   if (!g_bound.viewport_set || more || r.left != scissor.left || r.top != scissor.top ||
       r.right != scissor.right || r.bottom != scissor.bottom) [[unlikely]] {
     const plume::RenderRect scissors[d3d::kMaxRenderTargets] = {scissor, scissor, scissor, scissor};
     cmd->setScissors(scissors, count);
     g_bound.scissor = scissor;
+    ++g_bound.viewport_serial;  // port 783
   }
   if (!g_bound.viewport_set || more) [[unlikely]]
     g_bound.viewport_count = count;
@@ -1104,6 +1109,16 @@ inline void SetRootDescriptor(plume::RenderCommandList *cmd, const plume::Render
   g_bound.root_set[index] = true;
 }
 
+// The base's port 783 (pgr3-nx, 2026-12-02): see FastDrawLocked's SetViewport.
+REXCVAR_DEFINE_BOOL(pgr3_viewport_skip, true, "PGR3/Renderer",
+                    "Renut's fast draw path: SetViewport not called while its inputs and the list's viewport state are "
+                    "what its last call left (it would set nothing). Exact")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(Pgr3ViewportSkipOn, ::banjo::renut_gpu::kDsPgr3ViewportSkip)
+bool Pgr3ViewportSkipOn_slow_() {
+  static const bool on = REXCVAR_GET(pgr3_viewport_skip);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsPgr3ViewportSkip, on);
+}
 REXCVAR_DEFINE_BOOL(renut_record_ops_inline, true, "Renut",
                     "Renut's renderer, deko3d command stage: draw, pipeline, stream and index binds emitted inline "
                     "into the command stream chunk rather than through virtual recorder calls.")
@@ -2891,11 +2906,13 @@ bool ZeroStreamOnceOn_slow_() {
 }
 static_assert(std::is_trivially_destructible_v<Bound>, "ResetBound's placement new ends the old one's lifetime");
 [[gnu::cold, gnu::noinline]] void ResetBound(uint64_t generation) {
+  const uint32_t viewport_serial = g_bound.viewport_serial;  // port 783
   static const bool in_place = REXCVAR_GET(renut_reset_bound_in_place);
   if (in_place)
     ::new (static_cast<void *>(&g_bound)) Bound{};
   else
     g_bound = Bound{};
+  g_bound.viewport_serial = viewport_serial + 1;  // port 783
   g_bound.generation = generation;
 }
 [[gnu::always_inline]] inline void SyncBound(VideoState &s) {  // banjo-nx (2026-10-27): inline (a call a draw)
@@ -2972,6 +2989,16 @@ static void SsasrAliasedColorWinsLocked(const Targets &targets, u32 color_count,
     if (((color_mask >> (4 * i)) & 0xF) &&
         std::find(candidates.begin(), candidates.end(), targets.colors[i]) != candidates.end())
       targets.colors[i]->write_seq = ++g_surface_write_seq;
+}
+
+REXCVAR_DEFINE_BOOL(renut_ranges_of_written_buffers, true, "Renut",
+                    "A draw of part of a vertex buffer that was written lately keeps a converted copy of its own vertices "
+                    "when those hold still (proven by the store cards or their hash, as any kept range): 'written lately' is "
+                    "said of the whole buffer. false: converted again at every draw, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool RangesOfWrittenBuffersOn() {
+  static const bool on = REXCVAR_GET(renut_ranges_of_written_buffers);
+  return on;
 }
 
 // banjo-nx (2026-10-19, banjo_deko3d_depth_handover; "Depth hand-over" below): the targets of the draw whose textures
@@ -3266,7 +3293,7 @@ void UiDepthEnsureLocked(plume::RenderRect want) {
   g_bound.framebuffer = nullptr;
   g_bound.pipeline = nullptr;
   g_bound.layout = false;
-  g_bound.viewport_set = false;
+  g_bound.viewport_set = false, ++g_bound.viewport_serial;
 }
 void UiDepthCompleteLocked() {
   if (g_uip.active) {
@@ -3657,7 +3684,7 @@ void DropSmallerDepth(const GuestDevice &device, Targets &t, uint64_t vs_hash, u
         g_bound.framebuffer = nullptr;
         g_bound.pipeline = nullptr;
         g_bound.layout = false;
-        g_bound.viewport_set = false;
+        g_bound.viewport_set = false, ++g_bound.viewport_serial;
         return;
       }
     }
@@ -4076,7 +4103,7 @@ bool InheritEdramSurfaceLocked(HostSurface *target, bool from_view_sync = false)
     g_bound.framebuffer = nullptr;
     g_bound.pipeline = nullptr;
     g_bound.layout = false;
-    g_bound.viewport_set = false;
+    g_bound.viewport_set = false, ++g_bound.viewport_serial;
   }
   return true;
 }
@@ -4256,7 +4283,7 @@ void CarryEdramBeforeDrawLocked(const Targets &t) {
     g_bound.framebuffer = nullptr;
     g_bound.pipeline = nullptr;
     g_bound.layout = false;
-    g_bound.viewport_set = false;
+    g_bound.viewport_set = false, ++g_bound.viewport_serial;
   }
 }
 
@@ -10701,7 +10728,10 @@ bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies
     const plume::RenderInputSlot slot(stream, hs.host_stride, plume::RenderInputSlotClassification::PER_VERTEX_DATA);
     BindHashed(cmd, view, slot);
   }
-  if (!(g_bound.zero_bound && ZeroStreamOnceOn())) {
+  // Port 899: on a slot the layout leaves free, which a later layout may use for a real stream: bound at every draw then
+  // (SetVertexBuffer skips a bind the slot already holds); "bound once a list" holds for slot 16 alone.
+  const bool zero_fixed_slot = layout.zero_slot == kZeroStreamSlot;
+  if (!(zero_fixed_slot && g_bound.zero_bound && ZeroStreamOnceOn())) {
     if (!g_bound.zero_stream) {
       g_bound.zero_stream = Video::UploadsLocked().Allocate(kZeroStreamSize, 16);
       if (!g_bound.zero_stream)
@@ -10709,9 +10739,9 @@ bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies
       FillMissingInputDefaults(g_bound.zero_stream.cpu);  // keflings-nx (2026-10-30)
     }
     const plume::RenderVertexBufferView zero_view(g_bound.zero_stream.ref, kZeroStreamSize);
-    const plume::RenderInputSlot zero_slot(kZeroStreamSlot, 0);
+    const plume::RenderInputSlot zero_slot(layout.zero_slot, 0);
     SetVertexBuffer(cmd, zero_view, zero_slot);
-    g_bound.zero_bound = true;
+    g_bound.zero_bound = zero_fixed_slot;
   }
   return true;
 }
@@ -10791,7 +10821,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     const bool dumped = stream_dump && StreamDumpLog(vs, stream, src, hs, guest, first, count, call);
     const bool whole_range_draw = (first == 0u && count == src.vertex_count);
     const bool skip_range_entry =
-        (((dynamic_written_mask >> stream) & 1u) != 0u) ||
+        (((dynamic_written_mask >> stream) & 1u) != 0u && (whole_range_draw || !RangesOfWrittenBuffersOn())) ||
         (((not_in_cache_mask >> stream) & 1u) != 0u && whole_range_draw);
     CachedStream *const cached =
         queued && src.stride && !src.held && !skip_range_entry ? RangeEntry(key, key_hash) : nullptr;
@@ -10886,7 +10916,10 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     BindHashed(cmd, view, slot);
   }
 
-  if (!(g_bound.zero_bound && ZeroStreamOnceOn())) {
+  // Port 899: on a slot the layout leaves free, which a later layout may use for a real stream: bound at every draw then
+  // (SetVertexBuffer skips a bind the slot already holds); "bound once a list" holds for slot 16 alone.
+  const bool zero_fixed_slot = layout.zero_slot == kZeroStreamSlot;
+  if (!(zero_fixed_slot && g_bound.zero_bound && ZeroStreamOnceOn())) {
     if (!g_bound.zero_stream) {
       g_bound.zero_stream = Video::UploadsLocked().Allocate(kZeroStreamSize, 16);
       if (!g_bound.zero_stream)
@@ -10894,9 +10927,9 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
       FillMissingInputDefaults(g_bound.zero_stream.cpu);  // keflings-nx (2026-10-30)
     }
     const plume::RenderVertexBufferView zero_view(g_bound.zero_stream.ref, kZeroStreamSize);
-    const plume::RenderInputSlot zero_slot(kZeroStreamSlot, 0);
+    const plume::RenderInputSlot zero_slot(layout.zero_slot, 0);
     SetVertexBuffer(cmd, zero_view, zero_slot);
-    g_bound.zero_bound = true;
+    g_bound.zero_bound = zero_fixed_slot;
   }
   return true;
 }
@@ -14625,6 +14658,12 @@ REXCVAR_DEFINE_INT32(sasrt_renut_kick_copy_max_kb, 16384, "Banjo/Enhancements",
     .range(4, 65536)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(renut_diag_kick_late, false, "Renut",
+                    "Diagnostic of sasrt_renut_kick_stream_copies: how many of the vertex ranges converted from a kick's "
+                    "copies the game had written again by then (without the copies those draws show the next frame's "
+                    "vertices), with the largest named")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 struct SasrtKickCopies {
   using Range = KickRange;  // port 514: stream_cache_math.h (offset: in data)
   std::vector<Range> ranges;  // by physical address, not overlapping
@@ -14674,6 +14713,21 @@ std::vector<std::vector<u8>> g_kick_pool;
 std::atomic<uint64_t> g_kick_noted{0}, g_kick_copied{0}, g_kick_copied_bytes{0}, g_kick_too_big{0};
 std::atomic<uint64_t> g_kick_ns_scan{0}, g_kick_ns_check{0}, g_kick_ns_copy{0};  // the game thread's time in the takes
 uint64_t g_kick_fills_from_copies = 0, g_kick_fill_bytes_from_copies = 0, g_kick_fills = 0;
+// renut_diag_kick_late: the ranges whose guest bytes were not the copy's any more when the render thread came to them.
+uint64_t g_kick_late = 0, g_kick_late_bytes = 0;
+struct KickLate {
+  u32 physical = 0, stride = 0;
+  size_t bytes = 0;
+} g_kick_late_largest;
+void NoteKickLate(const u8 *copy, const u8 *guest, size_t bytes, u32 physical, u32 stride) {
+  static const bool on = REXCVAR_GET(renut_diag_kick_late);
+  if (!on || GuestReadablePrefix(guest, bytes) < bytes || std::memcmp(copy, guest, bytes) == 0)
+    return;
+  ++g_kick_late;
+  g_kick_late_bytes += bytes;
+  if (bytes > g_kick_late_largest.bytes)
+    g_kick_late_largest = {physical, stride, bytes};
+}
 
 // The copy holding [physical, physical + bytes), or null.
 const u8 *KickCopyOf(u32 physical, size_t bytes) {
@@ -14828,6 +14882,13 @@ void SasrtKickCopiesFrame() {
   RGPU_INFO("[sasrt] kick stream copies in 10 s, the game thread's time: scan {:.1f} ms, commit checks {:.1f} ms, "
             "copy {:.1f} ms", g_kick_ns_scan.exchange(0) / 1e6, g_kick_ns_check.exchange(0) / 1e6,
             g_kick_ns_copy.exchange(0) / 1e6);
+  static const bool late_on = REXCVAR_GET(renut_diag_kick_late);
+  if (late_on)
+    RGPU_INFO("[renut] ranges the game had written again before they were converted, in 10 s: {} ({:.1f} MB); the largest {} "
+              "bytes at {:08X}, stride {} (renut_diag_kick_late)", g_kick_late, double(g_kick_late_bytes) / 1048576.0,
+              g_kick_late_largest.bytes, g_kick_late_largest.physical, g_kick_late_largest.stride);
+  g_kick_late = g_kick_late_bytes = 0;
+  g_kick_late_largest = {};
   g_kick_fills_from_copies = g_kick_fill_bytes_from_copies = g_kick_fills = 0;
 }
 
@@ -14865,6 +14926,52 @@ static void RunAsyncVertexFills(void *ctx) {
   delete batch;
 }
 
+// Where the vertices converted or copied again every frame come from.
+REXCVAR_DEFINE_BOOL(renut_upload_census, false, "Renut",
+                    "Diagnostic: every 10 s, the guest buffers whose vertices took the most bytes of the upload ring "
+                    "(converted ranges, and the buffers shaders fetch by address), and why no copy of them was kept")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool UploadCensusOn() {
+  static const bool on = REXCVAR_GET(renut_upload_census);
+  return on;
+}
+struct UploadCensusItem {
+  uint64_t bytes = 0;
+  u32 times = 0, largest = 0, lowest = UINT32_MAX, highest = 0;
+};
+void UploadCensus(const u8 *guest, uint64_t bytes, uint64_t guest_bytes, u32 stride, const char *kind) {
+  static std::map<std::tuple<std::string, u32, u32>, UploadCensusItem> items;  // kind, stride, megabyte
+  static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  static uint64_t frame_from = TextureFrameLocked();
+  const u32 at = PhysicalOf(guest);
+  UploadCensusItem &item = items[{kind, stride, at >> 20}];
+  item.bytes += bytes;
+  ++item.times;
+  item.largest = std::max(item.largest, u32(bytes));
+  item.lowest = std::min(item.lowest, at);
+  item.highest = std::max(item.highest, u32(at + guest_bytes));
+  const auto now = std::chrono::steady_clock::now();
+  if (now < next)
+    return;
+  next = now + std::chrono::seconds(10);
+  const uint64_t frames = std::max<uint64_t>(TextureFrameLocked() - frame_from, 1);
+  frame_from = TextureFrameLocked();
+  std::vector<std::pair<std::tuple<std::string, u32, u32>, UploadCensusItem>> list(items.begin(), items.end());
+  items.clear();
+  std::sort(list.begin(), list.end(), [](const auto &a, const auto &b) { return a.second.bytes > b.second.bytes; });
+  uint64_t all = 0;
+  for (const auto &e : list)
+    all += e.second.bytes;
+  RGPU_INFO("[uploads] {:.2f} MB a frame over {} frames, {} places:", double(all) / double(frames) / 1048576.0, frames,
+            list.size());
+  for (size_t i = 0; i < std::min<size_t>(list.size(), 18); ++i) {
+    const auto &[key, v] = list[i];
+    RGPU_INFO("[uploads]   {:.2f} MB, {:.1f} times a frame, largest {} KB: {} stride {}, guest {:08X}-{:08X}",
+              double(v.bytes) / double(frames) / 1048576.0, double(v.times) / double(frames), v.largest >> 10,
+              std::get<0>(key), std::get<1>(key), v.lowest, v.highest);
+  }
+}
+
 void FlushVertexFillsLocked(bool allow_async) {
   ++g_flush_serial;  // banjo-nx: banjo_renut_exact_streams' intervals
   banjo::renut_gpu::CountKick();
@@ -14882,6 +14989,16 @@ void FlushVertexFillsLocked(bool allow_async) {
     async_batch->copies.reserve(g_copy_fills.size());
   }
   for (const PendingStreamFill &f : g_stream_fills) {
+    if (UploadCensusOn()) [[unlikely]] {
+      const auto cached = f.cacheable ? g_stream_cache.find(f.key) : g_stream_cache.end();
+      UploadCensus(f.guest, uint64_t(f.count) * f.host_stride, uint64_t(f.count) * f.stride, f.stride,
+                   f.dynamic_entry             ? "range, written too often"
+                   : !f.cacheable              ? "range, not cacheable"
+                   : cached == g_stream_cache.end() ? "range, no entry"
+                   : cached->second.dynamic    ? "range, marked dynamic"
+                   : cached->second.drops      ? "range, copy dropped before"
+                                               : "range, not held long enough");
+    }
     // sasrt-nx (2026-12-02, sasrt_renut_kick_stream_copies): the kick's copy of these bytes when there is one: the
     // conversion and the stream cache's tracking (its hash and its copy) read it, not the guest bytes, which may be the
     // next frame's already. The pages stamped either way.
@@ -14893,6 +15010,7 @@ void FlushVertexFillsLocked(bool allow_async) {
       if (const u8 *copy = KickCopyOf(physical, fill_bytes)) {
         ++g_kick_fills_from_copies;
         g_kick_fill_bytes_from_copies += fill_bytes;
+        NoteKickLate(copy, f.guest, fill_bytes, physical, f.stride);
         if (::renut::gpu::host_batch::CensusOn())  // port 514: counted as the guest path counts it (blur-nx's #12)
           ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kConvertRangeBytes, uint64_t(f.count) * f.host_stride);
         ConvertVertices(g_fill_elements.data() + f.first_element, f.element_count, f.host_stride, copy, f.stride,
@@ -14950,11 +15068,14 @@ void FlushVertexFillsLocked(bool allow_async) {
   g_fill_elements.clear();
   ++g_queued_generation;  // banjo-nx (2026-10-19): the table emptied
   for (const PendingCopy &c : g_copy_fills) {
+    if (UploadCensusOn()) [[unlikely]]
+      UploadCensus(c.src, c.size, c.size, 0, "fetched by address");
     // sasrt-nx (2026-12-02, sasrt_renut_kick_stream_copies): the kick's copy when there is one.
     if (KickCopiesOn()) [[unlikely]] {
       const u32 physical = PhysicalOf(c.src);
       StampFilledPages(physical, c.size);
       if (const u8 *copy = KickCopyOf(physical, c.size)) {
+        NoteKickLate(copy, c.src, c.size, physical, 0);
         std::memcpy(c.dst, copy, c.size);
         g_fetch_fill_bytes += c.size;
         continue;
@@ -15063,7 +15184,29 @@ bool DrawsWithoutPixelShader(const GuestDevice &device, const Targets &t, const 
 // Whether the draw log takes this frame: banjo_renut_diag_draw_log_s seconds after its first call, the next two frames;
 // culdcept-nx (2026-11-19, the battle's end fade, whose second varies from run to run): with
 // banjo_renut_diag_draw_log_until_s past it, one frame in every banjo_renut_diag_draw_log_every up to that second.
+// renut_capture_draw_log: or the frames after a capture request.
+REXCVAR_DEFINE_INT32(renut_capture_draw_log, 0, "Renut",
+                     "Diagnostic: a frame capture request (L3 + R3, the test script's CAPTURE) logs every draw, clear and "
+                     "resolve of the next so many frames ([drawlog], with each draw's textures) instead of reading the "
+                     "frame back, which an emulator may not do. 0: the capture")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+std::atomic<int32_t> g_draw_log_left{0};
+bool DrawLogLive() {
+  static const bool live = REXCVAR_GET(renut_capture_draw_log) > 0;
+  return live;
+}
 bool DrawLogFrameLocked(uint64_t frame) {
+  if (DrawLogLive()) [[unlikely]] {
+    static uint64_t last = ~uint64_t(0);
+    static bool on = false;
+    if (frame != last) {
+      last = frame;
+      on = g_draw_log_left.load(std::memory_order_relaxed) > 0;
+      if (on)
+        g_draw_log_left.fetch_sub(1, std::memory_order_relaxed);
+    }
+    return on;
+  }
   static const int32_t at = REXCVAR_GET(banjo_renut_diag_draw_log_s);
   if (at <= 0)
     return false;
@@ -15102,6 +15245,25 @@ bool DrawLogFrameLocked(uint64_t frame) {
 // console says whether the game hands both renderers the same parameters. A spec that cannot be read: off, said once.
 void LogPsConstants(const ShaderRecord *ps, const FloatConstants &constants, const SharedConstants &sc,
                     const TextureFetch *fetches, const GuestDevice &device) {
+  if (DrawLogLive() && ps && ps->entry && fetches && DrawLogFrameLocked(TextureFrameLocked())) [[unlikely]] {
+    std::string tex;  // renut_capture_draw_log: the draw's textures, as the game set them
+    for (u32 bits = ps->entry->textureFetchMask; bits; bits &= bits - 1) {
+      const u32 r = u32(std::countr_zero(bits));
+      if (r >= d3d::kTextureFetchSlots)
+        break;
+      u32 w = 0, h = 0, d = 0;
+      fetches[r].Size(w, h, d);
+      const u32 header = device.U32(d3d::kDeviceOffsetTextures + r * 4);
+      tex += fmt::format(" t{} {:08X} base {:08X} fmt {} {}x{}", r, header, fetches[r].BasePage() << 12,
+                         u32(fetches[r].Format()), w, h);
+      if (const HostTexture *t = FindHostTextureLocked(header); t && t->gpu_written)
+        tex += fmt::format(" (GPU's: {}x{} at {:.3g}x, format {}, {} resolves, {})", t->alloc_width, t->alloc_height,
+                           t->scale.Factor(), int(t->host_format), t->resolves,
+                           t->handed_from ? "left in its target" : "its own image");
+      tex += ';';
+    }
+    RGPU_INFO("[drawlog]   textures of ps {:016X}:{}", ps->hash, tex);
+  }
   struct Spec {
     uint64_t hash = 0;
     u32 first = 0, last = 0;
@@ -15665,6 +15827,8 @@ struct KeyHot {
 };
 struct FastState {
   bool valid = false;
+  u8 vp_count = 0;    // port 783: the colour target count and g_bound.viewport_serial after this path's last SetViewport
+  u32 vp_serial = 0;  // (0: the next fast draw sets it)
   uint64_t seq = 0;
   ShaderRecord *vs = nullptr, *ps = nullptr;  // ps: the device's, before the depth-only answer
   plume::RenderShader *host_vs = nullptr, *host_ps = nullptr;
@@ -16301,13 +16465,13 @@ void FlushResolveMipsLocked(HostTexture &t) {
   g_bound.framebuffer = nullptr;
   g_bound.pipeline = nullptr;
   g_bound.layout = false;
-  g_bound.viewport_set = false;
+  g_bound.viewport_set = false, ++g_bound.viewport_serial;
 }
 
 // sasrt-nx (2026-10-20, sasrt_renut_deko3d_clear_new; surfaces.cpp): a new target was cleared with its own framebuffer.
 void ForgetBoundTargetsLocked() {
   g_bound.framebuffer = nullptr;
-  g_bound.viewport_set = false;
+  g_bound.viewport_set = false, ++g_bound.viewport_serial;
 }
 
 // asura-nx: the bound framebuffer, pipeline, layout and viewport forgotten (textures.cpp CopyStackedResolve's draws).
@@ -16315,7 +16479,7 @@ void ForgetBoundGraphicsStateLocked() {
   g_bound.framebuffer = nullptr;
   g_bound.pipeline = nullptr;
   g_bound.layout = false;
-  g_bound.viewport_set = false;
+  g_bound.viewport_set = false, ++g_bound.viewport_serial;
 }
 
 void InvalidateFastDrawLocked() {
@@ -16755,7 +16919,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     Config c;
     c.on = REXCVAR_GET(banjo_renut_fast_draw) && REXCVAR_GET(banjo_renut_persistent_shared) &&
            REXCVAR_GET(banjo_renut_fetch_data_unread) && REXCVAR_GET(banjo_renut_chain_reuse);
-    c.draw_log = !REXCVAR_GET(banjo_renut_lean_diagnostics) || REXCVAR_GET(banjo_renut_diag_draw_log_s) > 0 ||
+    c.draw_log = !REXCVAR_GET(banjo_renut_lean_diagnostics) || (REXCVAR_GET(banjo_renut_diag_draw_log_s) > 0 || DrawLogLive()) ||
                  !REXCVAR_GET(renut_diag_ps_constants).empty();  // port 444: LogPsConstants is the full path's
     c.census = REXCVAR_GET(banjo_renut_diag_fast_census) || UnleashedCensusOn();
     c.verify = REXCVAR_GET(banjo_renut_fast_draw_verify);
@@ -17515,6 +17679,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
         RGPU_WARN("banjo_renut_fast_draw_verify: the kept viewport differs from the one computed");
     }
     f.viewport = viewport;
+  f.vp_serial = 0;  // port 783: the next SetViewport is made
     f.viewport_tiles = g_tiles.size();
     f.viewport_predication = g_replay_predication;
     SetShared(sc, sc.screen_space, u32(viewport.screen_space ? 1 : 0));
@@ -18132,7 +18297,14 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   if (g_bound.pipeline != pipeline)
     plume::Deko3DPrefetchPipelineShaders(pipeline);  // banjo-nx (2026-10-27): while the viewport and layout go first
 #endif
-  SetViewport(cmd, f.viewport.viewport, f.viewport.scissor, targets.color_count);
+  // Port 783 (pgr3-nx, pgr3_viewport_skip): not called when the kept viewport and the target count are the last fast draw's
+  // and the list's viewport state is what that draw's call left: it would set nothing (its compares read Bound's viewport
+  // lines, 25 KB from the first).
+  if (f.vp_serial != g_bound.viewport_serial || f.vp_count != targets.color_count || !Pgr3ViewportSkipOn()) {
+    SetViewport(cmd, f.viewport.viewport, f.viewport.scissor, targets.color_count);
+    f.vp_serial = g_bound.viewport_serial;
+    f.vp_count = u8(targets.color_count);
+  }
   if (!g_bound.layout) {
     cmd->setGraphicsPipelineLayout(s.draw_layout.get());
     cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
@@ -18449,6 +18621,7 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
   f.handed_none_gen = 0;
   f.sasrt_write_seq = g_surface_write_seq;  // sasrt-nx (2026-10-29): the EDRAM depth restore (FastDrawLocked)
   f.viewport = viewport;
+  f.vp_serial = 0;  // port 783: the next SetViewport is made
   f.viewport_tiles = g_tiles.size();
   f.viewport_predication = g_replay_predication;
   f.depth_only = depth_only;
@@ -19272,7 +19445,7 @@ bool SasrtCarryResolveContentLocked(HostTexture *from, HostTexture *to) {
   g_bound.framebuffer = nullptr;
   g_bound.pipeline = nullptr;
   g_bound.layout = false;
-  g_bound.viewport_set = false;
+  g_bound.viewport_set = false, ++g_bound.viewport_serial;
   return true;
 }
 
@@ -20030,6 +20203,11 @@ void S4QueueFile(std::filesystem::path path, std::vector<u8> bytes) {  // backen
 
 // Any thread: a capture of the frame after delay_ms (with s4ep2_frame_capture; nothing otherwise).
 void S4CaptureRequest(int delay_ms, const char *why) {
+  if (DrawLogLive()) {
+    g_draw_log_left.store(REXCVAR_GET(renut_capture_draw_log), std::memory_order_relaxed);
+    RGPU_INFO("[drawlog] requested ({}): {} frames", why, REXCVAR_GET(renut_capture_draw_log));
+    return;
+  }
   if (!S4CaptureOn())
     return;
   s4cap::g_request_at_ms.store(s4cap::NowMs() + std::max(delay_ms, 0), std::memory_order_release);
@@ -22350,10 +22528,10 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   }
   // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_lean_diagnostics): the draw log's check once, not a call per draw.
   static const bool draw_log = !REXCVAR_GET(banjo_renut_lean_diagnostics) ||
-                               REXCVAR_GET(banjo_renut_diag_draw_log_s) > 0 ||
+                               (REXCVAR_GET(banjo_renut_diag_draw_log_s) > 0 || DrawLogLive()) ||
                                !REXCVAR_GET(banjo_renut_diag_skip_shaders).empty();
   // Port 444 (renut_diag_ps_constants): before the skip below, so a skipped shader's constants are still logged.
-  static const bool ps_constants_log = !REXCVAR_GET(renut_diag_ps_constants).empty();
+  static const bool ps_constants_log = !REXCVAR_GET(renut_diag_ps_constants).empty() || DrawLogLive();
   if (ps_constants_log) [[unlikely]]
     LogPsConstants(ps, ps_constants, sc, draw_fetches.f, device);
   if (draw_log) {
@@ -22470,7 +22648,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
       g_bound.framebuffer = nullptr;
       g_bound.pipeline = nullptr;
       g_bound.layout = false;
-      g_bound.viewport_set = false;
+      g_bound.viewport_set = false, ++g_bound.viewport_serial;
     }
   }
   // banjo-nx (2026-10-26, the record-time draw path): what the next draw's FastDrawLocked starts from; not after a draw
@@ -24688,7 +24866,7 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
   g_bound.framebuffer = nullptr;
   g_bound.pipeline = nullptr;
   g_bound.layout = false;
-  g_bound.viewport_set = false;
+  g_bound.viewport_set = false, ++g_bound.viewport_serial;
   return true;
 }
 
@@ -25462,7 +25640,7 @@ bool ResolveFixed16Locked(HostSurface *surface, HostTexture *dest, const plume::
   g_bound.framebuffer = nullptr;
   g_bound.pipeline = nullptr;
   g_bound.layout = false;
-  g_bound.viewport_set = false;
+  g_bound.viewport_set = false, ++g_bound.viewport_serial;
   return true;
 }
 
@@ -25540,7 +25718,7 @@ bool S4ep2Resolve7e3Locked(HostSurface *surface, HostTexture *dest, const plume:
   g_bound.framebuffer = nullptr;
   g_bound.pipeline = nullptr;
   g_bound.layout = false;
-  g_bound.viewport_set = false;
+  g_bound.viewport_set = false, ++g_bound.viewport_serial;
   return true;
 }
 
@@ -25692,7 +25870,7 @@ bool RestoreDepthFromColorLocked(HostSurface *depth, HostSurface *color) {
       g_bound.framebuffer = nullptr;
       g_bound.pipeline = nullptr;
       g_bound.layout = false;
-      g_bound.viewport_set = false;
+      g_bound.viewport_set = false, ++g_bound.viewport_serial;
       static uint32_t logged_backup = 0;
       if (logged_backup++ < 4)
         RGPU_INFO("[renut] EDRAM depth restore: direct backup copy {}x{} -> {:08X} ({}x{}) "
@@ -25828,7 +26006,7 @@ bool RestoreDepthFromColorLocked(HostSurface *depth, HostSurface *color) {
   g_bound.framebuffer = nullptr;
   g_bound.pipeline = nullptr;
   g_bound.layout = false;
-  g_bound.viewport_set = false;
+  g_bound.viewport_set = false, ++g_bound.viewport_serial;
   return true;
 }
 
@@ -25925,7 +26103,7 @@ bool DrawSampleGridResolveLocked(HostSurface *grid, HostTexture *dest, const plu
   g_bound.framebuffer = nullptr;
   g_bound.pipeline = nullptr;
   g_bound.layout = false;
-  g_bound.viewport_set = false;
+  g_bound.viewport_set = false, ++g_bound.viewport_serial;
   return true;
 }
 
@@ -26001,7 +26179,7 @@ bool DrawCopyFromSlotLocked(uint32_t source_slot, HostTexture *dest, const plume
   g_bound.framebuffer = nullptr;
   g_bound.pipeline = nullptr;
   g_bound.layout = false;
-  g_bound.viewport_set = false;
+  g_bound.viewport_set = false, ++g_bound.viewport_serial;
   return true;
 }
 
@@ -26170,7 +26348,7 @@ bool DrawResolveFmt8Locked(HostSurface *surface, HostTexture *dest, const plume:
   g_bound.framebuffer = nullptr;
   g_bound.pipeline = nullptr;
   g_bound.layout = false;
-  g_bound.viewport_set = false;
+  g_bound.viewport_set = false, ++g_bound.viewport_serial;
   static uint32_t logged = 0;
   if (logged++ < 4)
     RGPU_INFO("[renut] Fmt8 resolve {:08X} (fmt_word {:08X}) -> {:08X} ({}x{}, ch={}) (watchdogs_renut_fmt8_alias)",
@@ -26403,7 +26581,7 @@ void SyncColorViewHalo3Locked(HostSurface *surface) {
   g_bound.framebuffer = nullptr;
   g_bound.pipeline = nullptr;
   g_bound.layout = false;
-  g_bound.viewport_set = false;
+  g_bound.viewport_set = false, ++g_bound.viewport_serial;
 }
 
 // asura-nx (v1.0.0; asura_renut_view_sync_32bpp): every pair of the 32bpp EDRAM layouts (8_8_8_8, 2_10_10_10,
@@ -26578,7 +26756,7 @@ void SyncColorView32bppLocked(HostSurface *surface) {
   g_bound.framebuffer = nullptr;
   g_bound.pipeline = nullptr;
   g_bound.layout = false;
-  g_bound.viewport_set = false;
+  g_bound.viewport_set = false, ++g_bound.viewport_serial;
 }
 
 // halo3-nx's pair as before, or asura-nx's every 32bpp pair (asura_renut_view_sync_32bpp, off).
@@ -26696,7 +26874,7 @@ bool DrawFusedEncodeResolveLocked(HostSurface *latest, HostTexture *dest, const 
   g_bound.framebuffer = nullptr;
   g_bound.pipeline = nullptr;
   g_bound.layout = false;
-  g_bound.viewport_set = false;
+  g_bound.viewport_set = false, ++g_bound.viewport_serial;
   return true;
 }
 
@@ -27135,7 +27313,7 @@ void CascadeCopyOthersLocked() {
   g_bound.framebuffer = nullptr;
   g_bound.pipeline = nullptr;
   g_bound.layout = false;
-  g_bound.viewport_set = false;
+  g_bound.viewport_set = false, ++g_bound.viewport_serial;
 }
 
 // A whole clear of a target's depth (ClearTargetsLocked, before the clear): the target that draws the cascades takes the
@@ -28310,7 +28488,7 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
           // The draw path binds its own layout, pipeline and viewport again.
           g_bound.pipeline = nullptr;
           g_bound.layout = false;
-          g_bound.viewport_set = false;
+          g_bound.viewport_set = false, ++g_bound.viewport_serial;
         }
       }
     }

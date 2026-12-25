@@ -155,6 +155,12 @@ REXCVAR_DEFINE_BOOL(rr6_depth_covers_colour, true, "Banjo/Enhancements",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // keflings-nx (2026-10-30, cd71f403).
+REXCVAR_DEFINE_BOOL(ncaa14_deko3d_zero_stream_slot, true, "Banjo/Renut",
+                    "deko3d renderer: the missing-input stream (keflings_renut_missing_input_w1's (0, 0, 0, 1)) on the "
+                    "highest of vertex buffers 0-15 its layout leaves free, instead of slot 16, which deko3d does not "
+                    "have: its elements were left a constant zero there. Off: slot 16, as before (base port 899, from "
+                    "ncaa14-nx, GPL-3.0)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(keflings_renut_missing_input_w1, true, "Banjo/Enhancements",
                     "From keflings-nx: vertex shader inputs the vertex declaration does not provide read (0, 0, 0, 1), as a "
                     "missing component does (D3D), instead of zeros (Keflings' models read a COLOR0 alpha they do not "
@@ -521,6 +527,10 @@ bool DepthCoversColourOn() {
 }
 bool MissingInputW1On() {
   static const bool on = REXCVAR_GET(keflings_renut_missing_input_w1);
+  return on;
+}
+bool Deko3DZeroStreamSlotOn() {
+  static const bool on = REXCVAR_GET(ncaa14_deko3d_zero_stream_slot);
   return on;
 }
 bool LoopConstantsOn_slow_() {

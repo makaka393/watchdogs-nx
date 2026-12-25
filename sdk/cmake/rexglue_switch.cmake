@@ -110,6 +110,8 @@ if(NOT TARGET rexglue_switch_startup)
         # blur-nx (2026-11-23, the boot crash): deko3d's aborts write rex_crash.log and leave a record on the stack
         # (switch_perf.cpp, __wrap_diagAbortWithResult).
         "LINKER:--wrap=diagAbortWithResult"
+        # Watch Dogs (2026-12-25): every C++ exception's type, text and callers in rex_throw.log (switch_perf.cpp).
+        "LINKER:--wrap=__cxa_throw"
         "LINKER:--wrap=__cxa_get_globals,--wrap=__cxa_get_globals_fast"
         "LINKER:--wrap=_ZSt18uncaught_exceptionv,--wrap=_ZSt19uncaught_exceptionsv")
 endif()
