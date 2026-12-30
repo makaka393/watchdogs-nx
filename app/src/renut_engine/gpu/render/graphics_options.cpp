@@ -15,6 +15,7 @@
 #include "renut_engine/gpu/backend/backend.h"
 #include "renut_engine/gpu/guest/widescreen.h"
 #include "renut_engine/gpu/render/format.h"
+#include "renut_engine/gpu/render/surfaces.h"  // UiScale
 
 REXCVAR_DEFINE_STRING(renut_shadow_resolution, "Resolution", "Nuts&Bolts/Graphics",
                       "Shadow map resolution, as a multiple of the console's: Resolution follows "
@@ -102,8 +103,8 @@ REXCVAR_DEFINE_INT32(banjo_renut_dynamic_test_s, 0, "Nuts&Bolts/Graphics",
     .range(0, 600)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(watchdogs_renut_keep_720p_ui, false, "WatchDogs/GPU",
-                    "Keep 1280x720 surfaces at 1x native scale while 3D (1152x648) uses scaled resolution, "
-                    "preserving razor-sharp 720p HUD and menus without an extra UI upscale pass")
+                    "Keep 1280x720 surfaces at the display's size (720 lines, or banjo_renut_display_height_docked) while 3D "
+                    "(1152x648) uses scaled resolution, preserving razor-sharp HUD and menus without an extra UI upscale pass")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_renut_scale_by_pitch, true, "WatchDogs/GPU",
                     "Use max(width, pitch) when testing post-process and quarter-screen target sizes so "
@@ -232,8 +233,10 @@ RenderScale SurfaceRenderScale(const d3d::SurfaceDesc &desc, RenderScale resolut
   const u32 eff_width = scale_by_pitch ? std::max(width, pitch) : width;
   static const bool keep_720p_ui = REXCVAR_GET(watchdogs_renut_keep_720p_ui);
   if (keep_720p_ui) {
+    // (Docked with banjo_renut_display_height_docked = 1080: at the display's 1920x1080. The game's own last pass scales the 3D
+    // image straight to it, and the HUD and all text are drawn at it.)
     if (width == 1280u && height == 720u)
-      return {};
+      return UiScale();
     // Keep square offscreen targets (cubemaps/paraboloid 256x256..32x32 including 2x MSAA, shadow maps
     // 512..1024, 1x1 luminance) at 1x so mip chains and shadow atlases never mismatch scale, while
     // pitch-only stencil surfaces with screen-wide pitch (e.g. 32x32 pitch 1152) still scale with depth.
@@ -327,7 +330,7 @@ int32_t DynamicStepLines(bool docked) {  // sasrt-nx (2026-11-09): sasrt_dynamic
 // Watch Dogs (2026-12-25): the game asks for no anisotropic filtering on nearly every texture (of 64 samplers made in the city 55 have
 // none and 9 have 2:1, whatever its TextureFilteringQuality says), and a cap can only take away: roads and walls seen at an angle were a
 // blur in the distance. watchdogs_aniso gives every texture with mip levels that is filtered linearly this ratio instead.
-// Also while the game runs (the menu's row, watchdogs_bench's "aniso=4", the automatic preset when the GPU is short of time):
+// Also while the game runs (the menu's row, watchdogs_bench's "aniso=4"):
 // SamplerSlotLocked keeps both figures with every sampler it remembers, so a new one is taken from the next draw on.
 namespace {
 struct AnisotropyState {
@@ -335,14 +338,13 @@ struct AnisotropyState {
   int32_t cap = 0;     // banjo_renut_anisotropy_cap
   int32_t asked = 0;   // watchdogs_aniso
   int32_t test = -1;   // the test's; -1: none
-  int32_t limit = 16;  // the automatic preset's
 };
 // What every texture bound asks for: bit 31 set once it is worked out, the ratio every mipmapped texture gets (under 2: the game's own) in
 // bits 8-15, the most a texture gets (0: no limit) in bits 0-7.
 std::atomic<uint32_t> g_anisotropy_now{0};
 
 void WorkOutAnisotropy(const AnisotropyState &s) {
-  const int32_t forced = std::clamp(s.test >= 0 ? s.test : std::min(s.asked, s.limit), 0, 16);
+  const int32_t forced = std::clamp(s.test >= 0 ? s.test : s.asked, 0, 16);
   const int32_t cap = forced >= 2 ? forced : std::clamp(s.cap, 0, 16);
   g_anisotropy_now.store(0x80000000u | uint32_t(forced) << 8 | uint32_t(cap), std::memory_order_relaxed);
 }
@@ -382,12 +384,6 @@ void SetAnisotropy(int32_t AnisotropyState::*value, int32_t ratio) {
 } // namespace
 
 void SetTestAnisotropy(int32_t ratio) { SetAnisotropy(&AnisotropyState::test, ratio); }
-void SetAnisotropyLimit(int32_t ratio) { SetAnisotropy(&AnisotropyState::limit, ratio); }
-int32_t AskedAnisotropy() {
-  AnisotropyState &s = Anisotropy();
-  std::lock_guard lock(s.mutex);
-  return s.asked;
-}
 
 uint32_t AnisotropyCap() { return AnisotropyNow() & 0xFFu; }
 
