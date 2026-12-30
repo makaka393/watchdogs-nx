@@ -15,6 +15,8 @@ banjo_renut_dynamic_resolution_handheld = false
 banjo_renut_render_height_handheld = 720
 banjo_renut_dynamic_resolution_docked = false
 banjo_renut_render_height_docked = 720
+# Docked: the last picture, the HUD and all text at 1920x1080 (1080), or everything at 1280x720 and the console scales it (720)
+banjo_renut_display_height_docked = 1080
 banjo_renut_smaa_after_ps = ""
 asura_renut_scale_without_composite_list = true
 watchdogs_renut_keep_720p_ui = true
@@ -99,7 +101,10 @@ kernel_critsec_spin = 48
 thread_mutant_acquire_fast = true
 thread_semaphore_address_wait = true
 clock_no_scaling = true
-banjo_code_blocks = false
+# The program (172 MB of code) and its data on 2 MB pages: far fewer page look-ups for the CPU. The memory it takes is given to the game's
+# own. Should a start die with it, the next one goes without (code_blocks.try beside the NRO).
+banjo_code_blocks = true
+ssasr_code_blocks_data = true
 ssasr_gpu_vfetch_layout = false
 ssasr_gpu_vfetch_index = false
 ssasr_gpu_round_urgent = false
@@ -157,7 +162,14 @@ watchdogs_cubemap_cull_max_verts = 0
 watchdogs_renut_cube_resolve_mips = true
 asura_renut_stacked_resolve_alias = true
 asura_renut_clear_aliases_32bpp = true
-watchdogs_perf_preset = "auto"
+# Graphics: "quality" (draws as far as the Xbox 360 while there is time to spare), "auto" (comes closer than quality when it has to hold
+# 30 frames a second), "balanced", "performance", "off" (the Xbox 360's own values). Also in the menu
+watchdogs_perf_preset = "quality"
+# The game's depth of field and motion blur
+watchdogs_blur = false
+# How far around you the detailed world is held in memory: factors for the game's own 640, 128, 90, 32, 64 and 128 m. Costs memory,
+# and the game's scripts ran into errors more often with it ("1, 1, 1.5, 1.45, 1" is 192 m, "1, 1, 2, 2, 1" 256 m; "": the game's own)
+watchdogs_world_rings = ""
 watchdogs_trim_far_traffic = true
 watchdogs_disable_paraboloid_reflections = true
 watchdogs_disable_depth_prepass = true
