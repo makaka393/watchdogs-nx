@@ -181,7 +181,7 @@ REXCVAR_DEFINE_STRING(profile, "default", "WatchDogs",
 static void WatchDogsMenuRows(std::vector<blur::GameMenuDialog::Setting>& settings, int language, const std::string&) {
   const bool russian = language == 6  /* game_menu_text.h */;
   const auto add = [&](const char* key, const char* label, const char* help,
-                       std::vector<blur::GameMenuDialog::Choice> choices, bool in_file) {
+                       std::vector<blur::GameMenuDialog::Choice> choices, bool in_file, bool restart = false) {
     if (!rex::cvar::GetFlagInfo(key))
       return;
     blur::GameMenuDialog::Setting row;
@@ -190,17 +190,29 @@ static void WatchDogsMenuRows(std::vector<blur::GameMenuDialog::Setting>& settin
     row.help = help;
     row.choices = std::move(choices);
     row.always_in_file = in_file;
+    row.restart = restart;
     settings.push_back(std::move(row));
   };
   add("watchdogs_perf_preset", russian ? "Графика" : "Graphics",
-      russian ? "Дальность прорисовки, детализация и тени. Авто добавляет детали, когда есть запас. Меняется сразу, размер теней после перезапуска."
-              : "Draw distance, detail and shadows. At once; the size of shadows with the next start.",
-      {{russian ? "Авто (держит 30 к/с)" : "Auto (holds 30 fps)", "auto", "\"auto\""},
-       {russian ? "Качество" : "Quality", "quality", "\"quality\""},
+      russian ? "Дальность прорисовки, детализация и тени. «Качество» и «Авто» рисуют дальше, пока есть запас. Меняется сразу, размер теней после перезапуска."
+              : "Draw distance, detail and shadows. Quality and Auto draw farther while there is time to spare. At once; the size of shadows with the next start.",
+      {{russian ? "Качество" : "Quality", "quality", "\"quality\""},
+       {russian ? "Авто (держит 30 к/с)" : "Auto (holds 30 fps)", "auto", "\"auto\""},
        {russian ? "Баланс" : "Balanced", "balanced", "\"balanced\""},
        {russian ? "Скорость" : "Performance", "performance", "\"performance\""},
        {russian ? "Как на Xbox 360" : "As on the Xbox 360", "off", "\"off\""}},
       true);
+  add("watchdogs_world_rings", russian ? "Подгрузка города" : "City held in memory",
+      russian ? "Как далеко вокруг тебя город подгружен целиком. 128 м у Xbox 360. Больше: предметы появляются дальше, но игра чаще читает карту."
+              : "How far around you the whole city is loaded. The Xbox 360 has 128 m. More: things appear farther away, and more is read from the card.",
+      {{russian ? "128 м" : "128 m", "", "\"\""},
+       {russian ? "192 м" : "192 m", "1, 1, 1.5, 1.45, 1", "\"1, 1, 1.5, 1.45, 1\""},
+       {russian ? "256 м" : "256 m", "1, 1, 2, 2, 1", "\"1, 1, 2, 2, 1\""}},
+      true, /*restart=*/true);
+  add("watchdogs_blur", russian ? "Размытие" : "Blur",
+      russian ? "Глубина резкости и смаз в движении, как на Xbox 360. Картинка с ними мутнее. Меняется сразу."
+              : "The Xbox 360's depth of field and motion blur. The picture is softer with them. At once.",
+      {{russian ? "Выкл" : "Off", "false", "false"}, {russian ? "Вкл" : "On", "true", "true"}}, true);
   add("watchdogs_aniso", russian ? "Чёткость дальних текстур" : "Texture filtering",
       russian ? "Дороги и стены под углом: чем больше, тем резче вдали и тем больше работы видеочипу. Меняется сразу."
               : "Roads and walls at an angle: higher is sharper in the distance and costs GPU time. At once.",
@@ -210,11 +222,10 @@ static void WatchDogsMenuRows(std::vector<blur::GameMenuDialog::Setting>& settin
   static const std::string test =
       "performance, LodScale=0.34, KillLodScale=0.26, RealTreesLodScale=0.32, VegetationLodScale=0.45, "
       "ClustersLodScale=0.34, TerrainLodScale=0.6, BuildingKillDistance=155, BuildingWorldKillDistance=145, aniso=1|"
-      "performance, aniso=1|auto, detail=0, aniso=1|auto, detail=0, aniso=2|auto, detail=0, aniso=4|auto, detail=0, aniso=8|"
-      "auto, detail=0.5, aniso=4|auto, detail=1, aniso=4|auto, detail=1, FXAAQualityLevel=0, aniso=4|quality, aniso=1|off, aniso=1";
+      "performance|auto, detail=0|quality, detail=0|quality, detail=0.5|quality, detail=1|quality, detail=0, aniso=8|off";
   add("watchdogs_bench", russian ? "Замер графики" : "Graphics test",
-      russian ? "Стой на месте: игра сама переберёт режимы по кругу и запишет в журнал цену каждого."
-              : "Stand still: the game goes through the presets and logs what each costs.",
+      russian ? "Стой на месте 3 минуты: игра сама дважды переберёт режимы, запишет в журнал цену каждого и вернёт твой."
+              : "Stand still for 3 minutes: the game goes through the presets twice, logs what each costs and goes back to yours.",
       {{russian ? "Выкл" : "Off", "", "\"\""}, {russian ? "Вкл" : "On", test, "\"" + test + "\""}}, false);
 }
 [[maybe_unused]] static const bool g_watchdogs_menu_rows = (blur::SetGameMenuRows(&WatchDogsMenuRows), true);

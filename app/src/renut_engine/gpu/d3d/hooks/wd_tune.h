@@ -153,8 +153,8 @@ constexpr WdRule kWdQuality[] = {
     {"MaxDecalCount", kMin, 80}, {"MaxDecalCountPerType", kMin, 24}, {"DisableClusterProjectedDecal", kSet, 1},
     {"DecalCullingNear", kMul, 0.8f}, {"DecalCullingFar", kMul, 0.8f}, {"SplineDecalCullingNear", kMul, 0.8f},
     {"SplineDecalCullingFar", kMul, 0.8f}, {"GenericDecalFadeRange", kMul, 0.8f},
-    // Buildings: "performance" drops them at 155 m and shows the plain model from 38 m on.
-    {"BuildingKillDistance", kMin, 900}, {"BuildingWorldKillDistance", kMin, 1500},
+    // Buildings: "performance" drops them at 155 m and shows the plain model from 38 m on. How far they go is the game's own here:
+    // it costs no draws in the street.
     {"BuildingSwitchDistance", kMin, 110}, {"BuildingRoofSwitchDistance", kMin, 480},
     {"DisableLODDithering", kSet, 1},
     // Shadows: three cascades of the game's own size that reach 95 m (two that reach 55 m in "performance").
@@ -170,6 +170,19 @@ constexpr WdRule kWdQuality[] = {
     {"MinRealTreeSizeCSM2", kMulMax, 1.3f, 2.0f}, {"MinRealTreeSizeCSM3", kMulMax, 1.3f, 3.5f},
     {"MaxStaticShadowMaps", kMin, 4}, {"ShadowOmniSpotMinCoverage", kMulMax, 1.5f, 0.08f},
     {"FSMShadowRange", kMul, 0.75f}, {"LRShadowKillDistanceScale", kMul, 0.75f},
+};
+
+// The far end of "quality" and "auto": the Xbox 360's own distances, and skyscrapers it does not show. Written over "quality"'s values;
+// only what moves with the load (WdDetailMoves), so it is reached while there is time to spare.
+constexpr WdRule kWdFar[] = {
+    {"LodScale", kMul, 0.9f}, {"KillLodScale", kMul, 0.55f}, {"DetailDistanceScaleModifier", kMul, 1.0f},
+    {"SceneObjectMinSize", kMul, 1.0f}, {"SceneObjectMinSizeDetail", kMul, 1.0f}, {"SceneObjectDepthPassMinSize", kMul, 1.0f},
+    {"ClusterObjectMinSize", kMul, 1.0f}, {"ClusterObjectMinSizeDetail", kMul, 1.0f}, {"ClusterZoomFactorScale", kMul, 1.0f},
+    {"RealTreeLeafMinSize", kMul, 1.0f}, {"RealTreeNodeMinSize", kMul, 1.0f}, {"RealTreeCapsMaxDistance", kMul, 1.0f},
+    {"LeavesRatio", kMul, 1.0f}, {"VegetationWindDistanceScale", kMul, 1.0f}, {"TerrainDetailViewDistance", kMul, 1.0f},
+    {"TerrainDetailBlendViewDistance", kMul, 1.0f}, {"DecalCullingNear", kMul, 1.0f}, {"DecalCullingFar", kMul, 1.0f},
+    {"SplineDecalCullingNear", kMul, 1.0f}, {"SplineDecalCullingFar", kMul, 1.0f}, {"GenericDecalFadeRange", kMul, 1.0f},
+    {"BuildingSwitchDistance", kMul, 1.0f}, {"BuildingRoofSwitchDistance", kMul, 1.0f},
 };
 
 float WdRuleValue(const WdRule &r, float v) {
@@ -280,6 +293,12 @@ void WdWriteQuality(u8 *cfg, bool start, bool disable_paraboloid, bool disable_d
     WdWriteWord(cfg + 944 + 12, 0);  // DepthPassMode
   if (!spots_cast_shadows)
     WdWriteWord(cfg + 1744 + 332, 0);  // SpotsCastShadows
+}
+
+void WdWriteFar(u8 *cfg) {
+  for (const WdRule &r : kWdFar)
+    if (const WdField *f = WdFieldNamed(r.name))
+      WdStoreField(cfg, *f, WdRuleValue(r, WdOrigField(cfg, *f)));
 }
 
 // Every setting with the game's value and the one written, once a preset is on: the test runs read it.

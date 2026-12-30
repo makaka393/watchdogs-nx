@@ -40,9 +40,9 @@ for path in sys.argv[1:]:
     low = [float(x) for x in re.findall(r'1 % low ([\d.]+) fps', t)]
     if low:
         print(f'1 % lows of the windows: median {pct(low, .5):.1f}, worst tenth {pct(low, .1):.1f}')
-    a = [(float(x), int(y or 0)) for x, y in re.findall(r'\[wd\] auto: detail ([\d.]+)(?:, filtering (\d+)x)?', t)]
+    a = [(float(x), int(y or 0)) for x, y in re.findall(r'\[wd\] (?:auto|quality): detail ([\d.]+)(?:, filtering (\d+)x)?', t)]
     if a:
-        print(f'automatic preset: detail median {pct([x for x, _ in a], .5):.2f}, share at 0 {100 * sum(x == 0 for x, _ in a) / len(a):.0f} %, at 1 '
+        print(f'moving presets: detail median {pct([x for x, _ in a], .5):.2f}, share at 0 {100 * sum(x == 0 for x, _ in a) / len(a):.0f} %, at 1 '
               f'{100 * sum(x >= .99 for x, _ in a) / len(a):.0f} %; filtering ' + ', '.join(f'{v}x {100 * sum(y == v for _, y in a) / len(a):.0f} %' for v in sorted({y for _, y in a})))
     s = [0.0] * 8
     for l in re.findall(r'read-ahead: (\d+) reads held, (\d+) of a file held whole, (\d+) waited for \((\d+) ms\), (\d+) missed \((\d+) ms[^\n]*?([\d.]+) MB from the SD for ([\d.]+) MB', t):

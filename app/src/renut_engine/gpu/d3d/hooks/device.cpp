@@ -117,30 +117,48 @@ REXCVAR_DEFINE_INT32(renut_ring_sink_mb, 4, "Renut",
 
 REXCVAR_DEFINE_STRING(watchdogs_perf_preset, "off", "WatchDogs/Performance",
                       "The game's own graphics settings (draw distance, level of detail, shadows): performance (the port's "
-                      "smallest: buildings end at 155 m), balanced, quality (far closer to the Xbox 360's), auto (between "
-                      "performance and quality, as much as holds 30 frames a second), off (the game's "
-                      "own values). Also while the game runs, but for the sizes of shadow maps");
+                      "smallest: buildings end at 155 m), balanced, quality (far closer to the Xbox 360's, and its own "
+                      "distances while there is time to spare), auto (from performance's distances to the Xbox 360's, as much "
+                      "as holds 30 frames a second), off (the game's own values). Also while the game runs, but for the sizes "
+                      "of shadow maps");
+REXCVAR_DEFINE_BOOL(watchdogs_blur, false, "WatchDogs/Performance",
+                    "The game's own depth of field and motion blur. false: off in every preset, the game's own values among them (they "
+                    "smear the picture of 648 lines, and cost the GPU a pass). Also while the game runs");
 REXCVAR_DEFINE_STRING(watchdogs_tune, "", "WatchDogs/Performance",
                       "Single graphics settings on top of the preset, by the game's own names: "
                       "\"BuildingKillDistance=1200, UseSSAO=1\" (wd_fields.inc has them all). Also while the game runs");
 REXCVAR_DEFINE_STRING(watchdogs_auto_low,
-                      "BuildingKillDistance=900, BuildingWorldKillDistance=1500, BuildingSwitchDistance=70, "
+                      "BuildingKillDistance=1900, BuildingWorldKillDistance=6000, BuildingSwitchDistance=70, "
                       "BuildingRoofSwitchDistance=200, LeavesRatio=0.24",
                       "WatchDogs/Performance",
-                      "watchdogs_perf_preset = auto: single settings of its low end, in place of the 'performance' preset's "
+                      "watchdogs_perf_preset = auto: single settings of its near end, in place of the 'performance' preset's "
                       "(measured in the street: how far buildings go costs no draws)");
-REXCVAR_DEFINE_STRING(watchdogs_auto_high, "LRShadowDisable=1, LodScale=0.85, KillLodScale=0.5", "WatchDogs/Performance",
-                      "watchdogs_perf_preset = auto: single settings of its high end, in place of the 'quality' preset's");
+REXCVAR_DEFINE_STRING(watchdogs_auto_high, "", "WatchDogs/Performance",
+                      "watchdogs_perf_preset = auto or quality: single settings of the far end, in place of its own (the game's own "
+                      "distances with 'quality''s switches)");
 REXCVAR_DEFINE_STRING(watchdogs_bench, "", "WatchDogs/Performance",
                       "A test of graphics settings: sets like watchdogs_tune's, each with its preset, separated by |. The game "
                       "goes through them in turn and the log gets a line for each: frame rate, render thread, GPU, draws");
+REXCVAR_DEFINE_INT32(watchdogs_bench_rounds, 2, "WatchDogs/Performance",
+                     "watchdogs_bench: how many times it goes through all the sets before it ends by itself and the graphics are as "
+                     "before (0: until it is switched off)")
+    .range(0, 1000);
+REXCVAR_DEFINE_BOOL(watchdogs_bench_at_start, false, "WatchDogs/Performance",
+                    "A watchdogs_bench in the toml starts with the game. false: only the menu's row starts it. (The menu saves its rows: a "
+                    "test left on went on in the next session, and its sets, the Xbox 360's motion blur among them, came and went "
+                    "every 12 seconds of play)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(watchdogs_bench_s, 12, "WatchDogs/Performance",
                      "watchdogs_bench: seconds a set stays on (the first three are not counted)")
     .range(5, 120);
 REXCVAR_DEFINE_DOUBLE(watchdogs_auto_ms, 31.5, "WatchDogs/Performance",
-                      "watchdogs_perf_preset \"auto\": the milliseconds a frame the render thread, the GPU and the game's own "
+                      "watchdogs_perf_preset auto and quality: the milliseconds a frame the render thread, the GPU and the game's own "
                       "thread may each take (33.3 are 30 frames a second); above it the detail goes down, 2.5 ms below it up")
     .range(10.0, 60.0)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_STRING(watchdogs_world_rings, "", "WatchDogs/Performance",
+                      "The game's loading rings (how far around the player the world is held in memory) times these factors, one for "
+                      "each ring, the last one for the rest: \"1, 1.5\". Costs memory. Empty: the game's own")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(watchdogs_log_config, false, "WatchDogs/Performance",
                     "Diagnostic: every graphics setting of the game with its own value and the one written")
@@ -319,9 +337,6 @@ u32 g_wd_patched_realtree_cfg = 0;
 u32 g_wd_patched_services_cfg = 0;
 u32 g_wd_patched_traffic_cfg = 0;
 u32 g_wd_patched_civ_opt = 0;
-u32 g_wd_patched_world_rings_buf = 0;
-float g_wd_world_ring_target[16] = {};
-u32 g_wd_world_ring_count = 0;
 u32 g_wd_patched_fake_traffic = 0;
 bool g_wd_sizes_locked = false;
 
@@ -399,11 +414,51 @@ bool WdCopyCarries(const u8 *from, const u8 *copy) {
   return any;
 }
 
+// CWorldConfig::LoadingRingSizes: how far around the player each layer of the world is held in memory, in metres. The preset's code
+// meant to shrink them but took their address (0xF9......, the game's physical memory) for a wrong one, so they were always the
+// game's own. watchdogs_world_rings makes them larger: a factor for each ("1, 1.5, 1.5"; the last one goes on).
+void PatchWatchdogsWorldRings(u8 *cfg, const char *tag) {
+  if (WdRawWord(cfg + 100) != kVtWorldConfig)
+    return;
+  const u32 va = WdRawWord(cfg + 108), count = WdRawWord(cfg + 112) >> 14;
+  if ((va & 3u) != 0 || va < 0x00100000u || va >= 0xFFFF0000u || count == 0 || count > 32u)
+    return;
+  u8 *rings = GuestPtr<u8>(va);
+  static u32 seen_va = 0;
+  static const std::vector<float> factors = [] {
+    std::vector<float> f;
+    const std::string text = REXCVAR_GET(watchdogs_world_rings);
+    for (const char *p = text.c_str(); *p;) {
+      char *end = nullptr;
+      const float v = std::strtof(p, &end);
+      if (end == p) {
+        ++p;
+        continue;
+      }
+      f.push_back(std::clamp(v, 0.25f, 4.0f));
+      p = end;
+    }
+    return f;
+  }();
+  if (seen_va == va && (factors.empty() || WdIntact(rings, {0, 4, 8, 12, 16, 20, 24})))
+    return;
+  seen_va = va;
+  std::string own, now;
+  for (u32 i = 0; i < count; ++i) {
+    const float v = std::bit_cast<float>(WdOrigWord(rings + i * 4));
+    const float k = factors.empty() ? 1.0f : factors[std::min<size_t>(i, factors.size() - 1)];
+    if (k != 1.0f && std::isfinite(v))
+      WdWriteWord(rings + i * 4, std::bit_cast<u32>(v * k));
+    own += fmt::format(" {:.0f}", v);
+    now += fmt::format(" {:.0f}", std::bit_cast<float>(WdRawWord(rings + i * 4)));
+  }
+  RGPU_INFO("[wd] the world's loading rings {} ({:#010x}): the game's{}, now{}", tag, va, own, now);
+}
+
 bool PatchWatchdogsEngineConfig(u8 *cfg, u32 va, const char *tag, int8_t mode) {
   if (!cfg || u32(LoadCfgI32(cfg, 0)) != kVtEngineConfig)
     return false;
   const bool perf = mode == 2;
-  const float ring_scale = mode >= 3 ? 1.0f : perf ? 0.78f : 0.88f;  // CWorldConfig::LoadingRingSizes
   if (u32(LoadCfgI32(cfg, 8)) != kVtPhysicConfig || u32(LoadCfgI32(cfg, 44)) != kVtPhysicQuality)
     return false;
   const u32 o_sn = u32(LoadCfgI32(cfg, 52)), o_sh = u32(LoadCfgI32(cfg, 56));
@@ -441,43 +496,7 @@ bool PatchWatchdogsEngineConfig(u8 *cfg, u32 va, const char *tag, int8_t mode) {
               tag, va, o_sn, o_sh, n_sn, n_sh, o_rn, o_rh, n_rn, n_rh, o_pn, o_ph, n_pn, n_ph,
               o_bdn, o_bdh, n_bdn, n_bdh, o_bsn, o_bsh, n_bsn, n_bsh, o_tn, o_th, n_tn, n_th);
   }
-  if (u32(LoadCfgI32(cfg, 100)) == kVtWorldConfig) {
-    const u32 ring_buf_va = LoadCfgU32(cfg, 108);
-    const u32 ring_cnt = LoadCfgU32(cfg, 112) >> 14;
-    if (IsValidGuestPtrVa(ring_buf_va) && ring_cnt >= 2u && ring_cnt <= 16u) {
-      if (u8 *rings = GuestPtr<u8>(ring_buf_va)) {
-        if (ring_buf_va != g_wd_patched_world_rings_buf || ring_cnt != g_wd_world_ring_count) {
-          float orig_r[4] = {};
-          for (u32 i = 0; i < ring_cnt; ++i) {
-            const float cur = LoadCfgF32(rings, i * 4u);
-            if (i < 4u)
-              orig_r[i] = cur;
-            float target = cur;
-            if (i >= 1u && cur > 128.0f && cur < 5000.0f && std::isfinite(cur)) {
-              target = std::max(128.0f, cur * ring_scale);
-              StoreCfgF32(rings, i * 4u, target);
-            }
-            g_wd_world_ring_target[i] = target;
-          }
-          g_wd_patched_world_rings_buf = ring_buf_va;
-          g_wd_world_ring_count = ring_cnt;
-          RGPU_INFO("[renut] WatchDogs CEngineConfig::CWorldConfig {} ({:#010x}) rings={}: "
-                    "({:.1f},{:.1f},{:.1f},{:.1f})->({:.1f},{:.1f},{:.1f},{:.1f})",
-                    tag, ring_buf_va, ring_cnt,
-                    orig_r[0], orig_r[1], orig_r[2], orig_r[3],
-                    g_wd_world_ring_target[0], g_wd_world_ring_target[1],
-                    ring_cnt > 2u ? g_wd_world_ring_target[2] : 0.0f,
-                    ring_cnt > 3u ? g_wd_world_ring_target[3] : 0.0f);
-        } else {
-          for (u32 i = 1u; i < ring_cnt; ++i) {
-            const float cur = std::bit_cast<float>(WdRawWord(rings + i * 4u));
-            if (cur > g_wd_world_ring_target[i] + 1.0f && std::isfinite(cur))
-              StoreCfgF32(rings, i * 4u, g_wd_world_ring_target[i]);
-          }
-        }
-      }
-    }
-  }
+  PatchWatchdogsWorldRings(cfg, tag);
   return true;
 }
 
@@ -1140,11 +1159,11 @@ void PatchWatchdogsFakeTrafficSettings(uint8_t *base, u32 mgr_va, const char *ta
             o_in, o_out, n_out, o_fov, n_fov);
 }
 
-// ---- The "auto" preset ----
-// Between "performance" (0) and "quality" (1), once a second a little nearer to the one or the other: as much detail as the
-// slowest of the three (the render thread, the GPU, the game's own thread) leaves time for. Only what the game reads
-// every frame moves: how far things are drawn and how early they become simpler. Switches, shadow ranges and sizes are
-// "quality"'s throughout, as a change of those would be seen.
+// ---- The presets that move with the load: "auto" and "quality" ----
+// Between a near end (0; "auto": "performance"'s distances, "quality": its own) and the far end (1: the Xbox 360's own, kWdFar), once a
+// second a little nearer to the one or the other: as much as the slowest of the three (the render thread, the GPU, the game's own
+// thread) leaves time for. Only what the game reads every frame moves: how far things are drawn and how early they become simpler.
+// Switches, shadow ranges and sizes are "quality"'s throughout, as a change of those would be seen.
 struct WdBlendWord {
   u16 off = 0;
   bool moves = false;
@@ -1173,16 +1192,21 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
                                    bool allow_tex_size, float &out_lod_scale);
 
 // Both ends from the game's own values: each preset written into a scratch copy of them.
-bool WdMakeBlend(const u8 *cfg, bool start) {
+bool WdMakeBlend(const u8 *cfg, bool start, int8_t mode) {
   alignas(16) static u8 low[kRenderConfigSize], high[kRenderConfigSize];
   for (u32 off = 0; off < kRenderConfigSize; off += 4)
     *reinterpret_cast<be_u32 *>(low + off) = *reinterpret_cast<be_u32 *>(high + off) = WdOrigWord(cfg + off);
   float lod = 0.0f;
-  const bool ok = PatchOneWatchdogsRenderConfig(low, 0, "(the low end of auto)", true, WatchdogsDisableParaboloid(), start, lod);
+  bool ok = true;
+  if (mode == 3) {
+    WdWriteQuality(low, start, WatchdogsDisableParaboloid(), WatchdogsDisableDepthPrepass(), WatchdogsSpotsCastShadows());
+  } else {
+    ok = PatchOneWatchdogsRenderConfig(low, 0, "(the near end of auto)", true, WatchdogsDisableParaboloid(), start, lod);
+    for (const WdOverride &o : WdParseSet(REXCVAR_GET(watchdogs_auto_low)).overrides)  // the near end's own single settings
+      WdStoreField(low, *o.field, o.value);
+  }
   WdWriteQuality(high, start, WatchdogsDisableParaboloid(), WatchdogsDisableDepthPrepass(), WatchdogsSpotsCastShadows());
-  // Either end's own values for single settings (watchdogs_auto_low, watchdogs_auto_high).
-  for (const WdOverride &o : WdParseSet(REXCVAR_GET(watchdogs_auto_low)).overrides)
-    WdStoreField(low, *o.field, o.value);
+  WdWriteFar(high);
   for (const WdOverride &o : WdParseSet(REXCVAR_GET(watchdogs_auto_high)).overrides)
     WdStoreField(high, *o.field, o.value);
   std::erase_if(g_wd_slots, [](const auto &e) {
@@ -1203,7 +1227,7 @@ bool WdMakeBlend(const u8 *cfg, bool start) {
     moving += w.moves;
     g_wd_blend.push_back(w);
   }
-  RGPU_INFO("[wd] auto: {} settings, {} of them move with the load", g_wd_blend.size(), moving);
+  RGPU_INFO("[wd] {}: {} settings, {} of them move with the load", WdModeName(mode), g_wd_blend.size(), moving);
   return true;
 }
 
@@ -1229,7 +1253,7 @@ bool WriteWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool start) {
                   WdRawWord(cfg + off));
         return false;
       }
-    if (mode == 4 && WdMakeBlend(cfg, start))
+    if (WdMakeBlend(cfg, start, mode))
       WdWriteBlend(cfg, g_wd_detail_fixed >= 0.0f ? g_wd_detail_fixed : g_wd_detail, true);
     else
       WdWriteQuality(cfg, start, WatchdogsDisableParaboloid(), WatchdogsDisableDepthPrepass(), WatchdogsSpotsCastShadows());
@@ -1238,6 +1262,9 @@ bool WriteWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool start) {
     if (!PatchOneWatchdogsRenderConfig(cfg, va, tag, mode == 2, WatchdogsDisableParaboloid(), start, lod))
       return false;
   }
+  for (const char *name : {"DepthOfField", "MotionBlur", "VelocityMotionBlur"})  // watchdogs_blur, whichever preset is on
+    if (const WdField *f = WdFieldNamed(name))
+      WdStoreField(cfg, *f, REXCVAR_GET(watchdogs_blur) ? WdOrigField(cfg, *f) : 0.0f);
   WdWriteOverrides(cfg, start);
   RGPU_INFO("[wd] render config {} ({:#010x}): {}, {} single settings", tag, va, WdModeName(mode), g_wd_overrides.size());
   static const bool log_all = REXCVAR_GET(watchdogs_log_config);
@@ -1283,13 +1310,13 @@ void SyncWatchdogsConfigCopy(const u8 *cfg, u32 cfg_va, const char *tag, bool st
   }
 }
 
-bool WatchdogsSettingsOn() { return WatchdogsPerfPresetMode() != 0 || !g_wd_overrides.empty(); }
+bool WatchdogsSettingsOn() { return WatchdogsPerfPresetMode() != 0 || !g_wd_overrides.empty() || !REXCVAR_GET(watchdogs_blur); }
 
 // What a change callback asks for (the game menu, any thread), taken by the game's thread at its next Swap.
 struct WdRequests {
   std::mutex mutex;
   std::string preset, tune, bench;
-  bool preset_set = false, tune_set = false, bench_set = false;
+  bool preset_set = false, tune_set = false, bench_set = false, blur_set = false;
 };
 WdRequests g_wd_requests;
 std::atomic<bool> g_wd_requested{false};
@@ -1311,7 +1338,15 @@ void ListenForWatchdogsSettings() {  // under g_wd_preset_mutex, once
   listen("watchdogs_perf_preset", &WdRequests::preset, &WdRequests::preset_set);
   listen("watchdogs_tune", &WdRequests::tune, &WdRequests::tune_set);
   listen("watchdogs_bench", &WdRequests::bench, &WdRequests::bench_set);
-  if (const std::string bench = REXCVAR_GET(watchdogs_bench); !bench.empty()) {
+  rex::cvar::RegisterChangeCallback("watchdogs_blur", [](std::string_view, std::string_view) {
+    std::lock_guard<std::mutex> lock(g_wd_requests.mutex);
+    g_wd_requests.blur_set = true;
+    g_wd_requested.store(true, std::memory_order_release);
+  });
+  if (const std::string bench = REXCVAR_GET(watchdogs_bench); !bench.empty() && !REXCVAR_GET(watchdogs_bench_at_start)) {
+    RGPU_INFO("[wdbench] a test left on in the last session: not gone on with (watchdogs_bench_at_start)");
+    rex::cvar::SetFlagByName("watchdogs_bench", "");
+  } else if (!bench.empty()) {
     std::lock_guard<std::mutex> lock(g_wd_requests.mutex);
     g_wd_requests.bench = bench;
     g_wd_requests.bench_set = true;
@@ -1324,6 +1359,8 @@ void OnWatchdogsConfigLoaded(uint8_t *base, u32 cfg_va, const char *reason) {
     return;
   std::lock_guard<std::mutex> lock(g_wd_preset_config_mutex);
   ListenForWatchdogsSettings();
+  if (WdRawWord(base + cfg_va) == kVtEngineConfig)
+    PatchWatchdogsWorldRings(base + cfg_va, reason);
   if (!WatchdogsSettingsOn())
     return;
   const int8_t mode = WatchdogsPerfPresetMode();
@@ -1479,6 +1516,12 @@ void TickWatchdogsBench() {
     if (b.rounds++)
       for (size_t i = 0; i < b.sets.size(); ++i)
         LogWatchdogsBench(fmt::format("all {} rounds", b.rounds - 1).c_str(), b.sets[i].name, b.sums[i]);
+    if (const int32_t most = REXCVAR_GET(watchdogs_bench_rounds); most > 0 && b.rounds > u32(most)) {
+      RGPU_INFO("[wdbench] over after {} rounds", most);
+      StopWatchdogsBench();
+      rex::cvar::SetFlagByName("watchdogs_bench", "");  // (the menu's row shows "off"; its callback finds no test to stop)
+      return;
+    }
   }
   b.since = now;
   const WdSet &next = b.sets[b.at];
@@ -1495,7 +1538,8 @@ void TickWatchdogsAuto() {
   if (now < next)
     return;
   next = now + std::chrono::seconds(1);
-  if (WatchdogsPerfPresetMode() != 4 || g_wd_blend.empty() || g_wd_detail_fixed >= 0.0f)
+  const int8_t mode = WatchdogsPerfPresetMode();
+  if ((mode != 4 && mode != 3) || g_wd_blend.empty() || g_wd_detail_fixed >= 0.0f)
     return;
   const auto s = renut::frame_stats::Get();
   if (s.fps < 1.0 || !s.render_thread_known || !s.gpu_known)
@@ -1505,27 +1549,24 @@ void TickWatchdogsAuto() {
   // Never down while the game holds its 30 frames; never down for a hitch the three have no part in (a load from the card).
   const double load = std::max(s.render_thread_ms, s.gpu_ms), worst = std::max(load, s.cpu_ms);
   const bool holds = s.fps >= 29.3;
+  static int rest = 0;  // seconds before it goes up again after it had to go down
   double step = 0.0;
   if (!holds && worst > budget)
     step = -std::clamp((worst - budget) * 0.05, 0.03, 0.25);
   else if (holds && load < budget - 2.5 && s.cpu_ms < budget - 1.0)
     step = std::clamp((budget - 2.5 - load) * 0.01, 0.01, 0.05);
+  if (step < 0.0)
+    rest = 10;
+  else if (rest > 0)
+    --rest, step = 0.0;
   const float detail = float(std::clamp(double(g_wd_detail) + step, 0.0, 1.0));
   if (now >= next_log) {
     next_log = now + std::chrono::seconds(10);
-    RGPU_INFO("[wd] auto: detail {:.2f}, filtering {}x; {:.1f} fps, render thread {:.1f} ms, GPU {:.1f} ms, game thread {:.1f} ms",
-              detail, ::renut::gpu::MinAnisotropy(), s.fps, s.render_thread_ms, s.gpu_ms, s.cpu_ms);
+    RGPU_INFO("[wd] {}: detail {:.2f}, filtering {}x; {:.1f} fps, render thread {:.1f} ms, GPU {:.1f} ms, game thread {:.1f} ms",
+              WdModeName(mode), detail, ::renut::gpu::MinAnisotropy(), s.fps, s.render_thread_ms, s.gpu_ms, s.cpu_ms);
   }
-  // The texture filtering costs the GPU alone: a step down while it is the GPU that takes too long, a step up again after ten
-  // seconds with time to spare.
-  static int32_t aniso_limit = 16, spare_seconds = 0;
-  const int32_t aniso = std::min(::renut::gpu::AskedAnisotropy(), aniso_limit);
-  spare_seconds = holds && s.gpu_ms < budget - 4.0 ? spare_seconds + 1 : 0;
-  if (!holds && s.gpu_ms > budget && s.gpu_ms >= s.render_thread_ms && aniso > 2)
-    aniso_limit = aniso / 2;
-  else if (spare_seconds >= 10 && aniso_limit < ::renut::gpu::AskedAnisotropy())
-    aniso_limit *= 2, spare_seconds = 0;
-  ::renut::gpu::SetAnisotropyLimit(aniso_limit);
+  // (The texture filtering stays what the player asked for. It went from 4x to 2x and back with the GPU's load at first: 33 times in one
+  // evening the whole picture turned dull and sharp again, and the console's own test finds 2x no cheaper than 4x: 21.1 and 20.7 ms.)
   if (detail == g_wd_detail)
     return;
   g_wd_detail = detail;
@@ -1545,15 +1586,16 @@ void TakeWatchdogsRequests() {
   if (!g_wd_requested.exchange(false, std::memory_order_acquire))
     return;
   std::string preset, tune, bench;
-  bool preset_set, tune_set, bench_set;
+  bool preset_set, tune_set, bench_set, blur_set;
   {
     std::lock_guard<std::mutex> lock(g_wd_requests.mutex);
     preset = g_wd_requests.preset, tune = g_wd_requests.tune, bench = g_wd_requests.bench;
     preset_set = std::exchange(g_wd_requests.preset_set, false);
     tune_set = std::exchange(g_wd_requests.tune_set, false);
     bench_set = std::exchange(g_wd_requests.bench_set, false);
+    blur_set = std::exchange(g_wd_requests.blur_set, false);
   }
-  if (preset_set || tune_set) {
+  if (preset_set || tune_set || blur_set) {
     StopWatchdogsBench();
     const int8_t mode = preset_set ? std::max<int8_t>(WdModeNamed(preset), 0) : WatchdogsPerfPresetMode();
     ChangeWatchdogsSettings(mode, tune_set ? WdParseSet(tune).overrides : g_wd_overrides, "changed");
