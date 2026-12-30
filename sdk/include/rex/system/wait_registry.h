@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <string>
 #include <cstddef>
 #include <cstdint>
 
@@ -85,5 +86,10 @@ SignalView FindSignal(uint32_t handle);
 
 uint64_t FileReads();
 uint64_t FileReadBytes();
+
+// Watch Dogs (2026-12-26): what the game's main thread waited for since the last call, the dearest places first, each by its callers on
+// the guest's stack. On the console this thread holds the frame rate, and a quarter of its time it waits. Empty: nothing noted.
+std::string MainWaits(size_t places);
+bool WaitIsMainThread();  // the calling thread is the title's main one (xobject.cpp)
 
 }  // namespace rex::system::waitreg

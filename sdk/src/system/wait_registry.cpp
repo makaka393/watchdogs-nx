@@ -2,7 +2,13 @@
 #include <rex/platform.h>
 #include <rex/system/wait_registry.h>
 
+#include <algorithm>
 #include <chrono>
+#include <iterator>
+#include <mutex>
+#include <utility>
+
+#include <fmt/format.h>
 
 #if REX_PLATFORM_SWITCH
 #include <switch.h>
@@ -49,6 +55,7 @@ std::atomic<uint64_t> g_file_read_bytes{0};
 // The thread's slot, given back when the thread exits.
 struct ThreadSlot {
   int index = -1;  // -1: not claimed yet, -2: none free
+  int main = -1;   // 1: the title's main thread (MainWaits), -1: not asked yet
   ~ThreadSlot() {
     if (index >= 0) {
       Slot& s = g_slots[index];
@@ -80,6 +87,35 @@ Slot* MySlot() {
     }
   }
   return t_slot.index >= 0 ? &g_slots[t_slot.index] : nullptr;
+}
+
+// MainWaits: written by the main thread after each of its waits, read once a report.
+struct MainSite {
+  uint32_t guest[5];
+  uint32_t kind, count;
+  uint64_t ns, longest_ns;
+};
+MainSite g_main_sites[64];
+uint64_t g_main_from_ns = 0;
+std::mutex g_main_mutex;
+
+void NoteMainWait(const Slot& s, uint64_t ns) {
+  uint32_t guest[5];
+  for (int i = 0; i < 5; ++i) guest[i] = s.guest[i].load(std::memory_order_relaxed);
+  std::lock_guard lock(g_main_mutex);
+  MainSite* at = &g_main_sites[std::size(g_main_sites) - 1];  // (full: the last one takes the rest)
+  for (MainSite& e : g_main_sites) {
+    if (e.count == 0 || std::equal(guest, guest + 5, e.guest)) {
+      at = &e;
+      break;
+    }
+  }
+  if (at->count++ == 0) {
+    std::copy(guest, guest + 5, at->guest);
+    at->kind = s.kind.load(std::memory_order_relaxed);
+  }
+  at->ns += ns;
+  at->longest_ns = std::max(at->longest_ns, ns);
 }
 
 Signal& SignalOf(uint32_t handle) {
@@ -132,7 +168,10 @@ void BeginSlow(uint32_t handle, uint32_t object_type, uint32_t count, uint32_t k
 void EndSlow() {
   if (t_slot.index < 0) return;
   Slot& s = g_slots[t_slot.index];
-  if (s.since_ns.load(std::memory_order_relaxed) == 0) return;
+  const uint64_t since = s.since_ns.load(std::memory_order_relaxed);
+  if (since == 0) return;
+  if (t_slot.main < 0) t_slot.main = WaitIsMainThread() ? 1 : 0;
+  if (t_slot.main == 1) NoteMainWait(s, NowNs() - since);
   const uint32_t q = s.seq.load(std::memory_order_relaxed);
   s.seq.store(q + 1, std::memory_order_relaxed);
   std::atomic_thread_fence(std::memory_order_release);
@@ -182,6 +221,29 @@ size_t CopyWaits(WaitView* out, size_t max) {
     }
   }
   return n;
+}
+
+std::string MainWaits(size_t places) {
+  MainSite sites[std::size(g_main_sites)];
+  uint64_t from;
+  {
+    std::lock_guard lock(g_main_mutex);
+    std::copy(std::begin(g_main_sites), std::end(g_main_sites), sites);
+    std::fill(std::begin(g_main_sites), std::end(g_main_sites), MainSite{});
+    from = std::exchange(g_main_from_ns, NowNs());
+  }
+  std::sort(std::begin(sites), std::end(sites), [](const MainSite& a, const MainSite& b) { return a.ns > b.ns; });
+  uint64_t ns = 0, count = 0;
+  for (const MainSite& e : sites) ns += e.ns, count += e.count;
+  if (count == 0 || from == 0) return {};
+  std::string out = fmt::format("the main thread waited {:.0f} ms of {:.0f} in {} waits:", ns / 1e6, (g_main_from_ns - from) / 1e6, count);
+  for (size_t i = 0; i < std::min(places, std::size(sites)) && sites[i].count; ++i) {
+    const MainSite& e = sites[i];
+    out += fmt::format("{} {:.0f} ms in {} (longest {:.1f}{}) at {:08X} < {:08X} < {:08X} < {:08X} < {:08X}", i ? ";" : "", e.ns / 1e6, e.count,
+                       e.longest_ns / 1e6, e.kind == kWaitAll ? ", all" : e.kind == kWaitAny ? ", any" : "", e.guest[0], e.guest[1], e.guest[2],
+                       e.guest[3], e.guest[4]);
+  }
+  return out;
 }
 
 SignalView FindSignal(uint32_t handle) {

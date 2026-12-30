@@ -342,6 +342,8 @@ void MaybeSummaryIo(uint64_t now_us) {
     REXKRNL_INFO("[threads] bare waits: {} of more than switch_poll_spin_us, {} rests; the longest {:.2f} ms (the loop at {:08X})", waits, rests,
                  longest_us / 1000.0, longest_at);
 #endif
+  if (const std::string waits_of_main = rex::system::waitreg::MainWaits(8); !waits_of_main.empty())
+    REXKRNL_INFO("[threads] {}", waits_of_main);
 
   /*
    * The line that tells whether a block cache is worth it and whether the window has anything to do.

@@ -94,6 +94,11 @@ void rex::system::waitreg::WaitGuestCallers(uint32_t out[5]) {
   }
 }
 
+bool rex::system::waitreg::WaitIsMainThread() {
+  auto* thread = rex::system::XThread::GetCurrentThread();
+  return thread && thread->main_thread();
+}
+
 REXCVAR_DECLARE(bool, kernel_handle_lookup_striped);  // port 401: system/util/object_table.cpp
 
 namespace rex::system {
