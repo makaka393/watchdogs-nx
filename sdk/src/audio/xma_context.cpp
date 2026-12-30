@@ -1073,7 +1073,9 @@ int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
   // Allocate ffmpeg stuff:
   av_packet_ = av_packet_alloc();
   assert_not_null(av_packet_);
-  av_packet_->buf = av_buffer_alloc(128 * 1024);
+  // (Watch Dogs, 2026-12-25. Never the packet's data, which lies in xma_frame_ or cache_prev_packet_: it only tells
+  // avcodec_send_packet that the data is held by someone, so it makes no copy. At 128 KB for each of the 320 contexts it held 40 MB.)
+  av_packet_->buf = av_buffer_alloc(AV_INPUT_BUFFER_PADDING_SIZE);
 
   // find the XMA2 audio decoder
   av_codec_ = avcodec_find_decoder(AV_CODEC_ID_XMAFRAMES);
@@ -1082,15 +1084,9 @@ int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
     return 1;
   }
 
-  av_context_ = avcodec_alloc_context3(av_codec_);
-  if (!av_context_) {
-    REXAPU_ERROR("XmaContext {}: Couldn't allocate context", id);
-    return 1;
-  }
-
-  // Initialize these to 0. They'll actually be set later.
-  av_context_->channels = 0;
-  av_context_->sample_rate = 0;
+  // No codec yet (Watch Dogs, 2026-12-25): OpenCodec makes it before the first decode, as it always did, and used to throw away the one
+  // made here: 458 KB for each of the 320 contexts, 143 MB of the heap.
+  codec_stale_ = true;
 
   av_frame_ = av_frame_alloc();
   if (!av_frame_) {
@@ -1446,6 +1442,10 @@ void XmaContext::ResetDecoderState() {
   // blur-nx (2026-11-13, M-05 lazy open): the format PrepareDecoder compares is codec_rate_ / codec_channels_.
   codec_rate_ = 0;
   codec_channels_ = 0;
+  // The codec goes with the sound (Watch Dogs, 2026-12-25): the next one opens its own (OpenCodec), if the frame cache does not answer
+  // it whole.
+  avcodec_free_context(&av_context_);
+  codec_stale_ = true;
   raw_frame_.fill(0);
   in_silence_ = false;  // a new sound does not inherit the previous one's silence
   current_frame_remaining_subframes_ = 0;

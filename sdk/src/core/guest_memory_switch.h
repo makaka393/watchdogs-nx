@@ -74,6 +74,9 @@ uint8_t* RexGmInit(size_t size);
 /* kameo-nx (2026-11-05): false, before RexGmInit: the window anywhere, on 4 KB pages (banjo_window_blocks). */
 void RexGmSetWindowBlocks(bool on);
 
+/* Watch Dogs (2026-12-26): memory of the caller's for the game's to lie in (ui/switch_code_blocks.cpp's left-over copy), for good. */
+size_t RexGmGiveMemory(void* at, size_t size);
+
 /* kameo-nx (2026-11-05): the TLB's cost in game memory and the NRO's code, a line of text at a time (banjo_tlb_test_s). */
 void RexGmLatencyTest(void (*emit)(const char*));
 

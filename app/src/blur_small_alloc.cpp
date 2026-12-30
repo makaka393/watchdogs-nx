@@ -475,14 +475,24 @@ std::string Report(double seconds) {
 }
 }  // namespace ssasr_alloc_census
 
+// WD_HEAP_CENSUS (a test build, src/profiler/heap_census_switch.cpp): the place that asked, for the block malloc gives.
+#ifdef WD_HEAP_CENSUS
+extern thread_local uintptr_t t_heap_census_site;
+#define WD_HEAP_SITE struct Site { Site(void* ra) { t_heap_census_site = uintptr_t(ra); } ~Site() { t_heap_census_site = 0; } } site(__builtin_return_address(0))
+#else
+#define WD_HEAP_SITE do {} while (0)
+#endif
+
 void* operator new(std::size_t n) {
   if (void* p = SmallNew(n)) return p;
+  WD_HEAP_SITE;
   if (ssasr_alloc_census::g_on.load(std::memory_order_relaxed)) [[unlikely]]
     ssasr_alloc_census::Note(reinterpret_cast<uintptr_t>(__builtin_return_address(0)), n);
   return SystemNew(n);
 }
 void* operator new[](std::size_t n) {
   if (void* p = SmallNew(n)) return p;
+  WD_HEAP_SITE;
   if (ssasr_alloc_census::g_on.load(std::memory_order_relaxed)) [[unlikely]]
     ssasr_alloc_census::Note(reinterpret_cast<uintptr_t>(__builtin_return_address(0)), n);
   return SystemNew(n);

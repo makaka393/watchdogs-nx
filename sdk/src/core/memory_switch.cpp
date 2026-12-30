@@ -48,6 +48,7 @@
 bool RexWindowBlocksOn();
 // kameo-nx (2026-11-05): what ui/switch_code_blocks.cpp did, before there was a log.
 extern "C" const char* RexCodeBlocksStatus(void);
+extern "C" size_t RexCodeBlocksLeft(void** at);  // Watch Dogs (2026-12-26): the memory it left over
 #include <rex/memory/utils.h>
 
 #include "guest_memory_switch.h"
@@ -294,6 +295,11 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, siz
               reinterpret_cast<uintptr_t>(RexGmBase()),
               (reinterpret_cast<uintptr_t>(RexGmBase()) & 0x1FFFFF) ? "not on" : "on");
   REXLOG_INFO("{}", RexCodeBlocksStatus());
+  void* left = nullptr;
+  if (const size_t size = RexCodeBlocksLeft(&left)) {
+    const size_t used = RexGmGiveMemory(left, size);
+    REXLOG_INFO("[code blocks] the loader's old copy, {} MB, takes the game's memory first: {} MB of it", size >> 20, used >> 20);
+  }
   return kSwitchMapping;
 }
 

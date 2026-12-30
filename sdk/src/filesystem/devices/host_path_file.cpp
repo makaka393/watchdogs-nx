@@ -17,7 +17,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <iterator>
 #include <list>
 #include <map>
 #include <memory>
@@ -417,17 +420,163 @@ struct RangeKeyHash {
   }
 };
 
+/*
+ * The ranges' memory (Watch Dogs, 2026-12-25): pages of 4 KB out of pieces of 1,984 KB, where every range was a block of the heap of its
+ * own. Five thousand ranges of 1 KB to a few MB that come and go for hours leave holes of every size all over the heap, small things
+ * settle in them, and the next large block has to come from new memory. The pieces are taken as they are needed, up to the cache's
+ * size, and go back only when memory is short (TrimRangeCache). A little under 2 MB, so that one fits into the holes that blocks
+ * aligned to 2 MB leave.
+ */
+class RangePages {
+ public:
+  static constexpr size_t kPage = 4096;
+  static constexpr size_t kPiece = size_t(1984) << 10;
+  static constexpr size_t kPerPiece = kPiece / kPage;
+  static size_t CostOf(size_t bytes) { return (bytes + kPage - 1) / kPage * kPage; }
+
+  // Pages for 'bytes' into 'out'. false: no memory for another piece (nothing is taken then).
+  bool Take(size_t bytes, std::vector<uint8_t*>& out) {
+    const size_t count = (bytes + kPage - 1) / kPage;
+    std::lock_guard lock(mutex_);
+    while (free_ < count) {
+      Piece piece;
+      piece.base = static_cast<uint8_t*>(std::malloc(kPiece));
+      if (!piece.base) {
+        return false;
+      }
+      try {
+        piece.free.reserve(kPerPiece);
+        for (size_t i = kPerPiece; i-- > 0;) {
+          piece.free.push_back(uint16_t(i));
+        }
+        pieces_.push_back(std::move(piece));
+      } catch (const std::bad_alloc&) {
+        std::free(piece.base);
+        return false;
+      }
+      free_ += kPerPiece;
+    }
+    try {
+      out.reserve(count);
+    } catch (const std::bad_alloc&) {
+      return false;
+    }
+    for (Piece& piece : pieces_) {  // (the first pieces fill up first, so the last ones empty)
+      while (out.size() < count && !piece.free.empty()) {
+        out.push_back(piece.base + size_t(piece.free.back()) * kPage);
+        piece.free.pop_back();
+      }
+      if (out.size() == count) {
+        break;
+      }
+    }
+    free_ -= count;
+    return true;
+  }
+
+  void Give(const std::vector<uint8_t*>& pages) {
+    std::lock_guard lock(mutex_);
+    Piece* piece = nullptr;
+    for (uint8_t* page : pages) {
+      if (!piece || page < piece->base || page >= piece->base + kPiece) {
+        piece = PieceOf(page);
+      }
+      piece->free.push_back(uint16_t((page - piece->base) / kPage));  // (never grows: reserved)
+    }
+    free_ += pages.size();
+  }
+
+  // The bases of the pieces that have to go for the rest to fit 'keep' bytes: those with the most pages free.
+  std::vector<uint8_t*> Beyond(uint64_t keep) {
+    std::lock_guard lock(mutex_);
+    std::vector<std::pair<size_t, uint8_t*>> by_free;
+    for (const Piece& piece : pieces_) {
+      by_free.push_back({piece.free.size(), piece.base});
+    }
+    std::sort(by_free.begin(), by_free.end(), std::greater<>());
+    std::vector<uint8_t*> out;
+    for (size_t i = 0; i + size_t(keep / kPiece) < by_free.size(); ++i) {
+      out.push_back(by_free[i].second);
+    }
+    return out;
+  }
+
+  // The empty pieces back to the heap; what they held.
+  uint64_t ReleaseEmpty() {
+    std::lock_guard lock(mutex_);
+    uint64_t given = 0;
+    std::erase_if(pieces_, [&](Piece& piece) {
+      if (piece.free.size() != kPerPiece) {
+        return false;
+      }
+      std::free(piece.base);
+      free_ -= kPerPiece;
+      given += kPiece;
+      return true;
+    });
+    return given;
+  }
+
+ private:
+  struct Piece {
+    uint8_t* base = nullptr;
+    std::vector<uint16_t> free;
+  };
+  Piece* PieceOf(const uint8_t* page) {
+    for (Piece& piece : pieces_) {
+      if (page >= piece.base && page < piece.base + kPiece) {
+        return &piece;
+      }
+    }
+    std::abort();  // not a page of ours
+  }
+  std::mutex mutex_;
+  std::vector<Piece> pieces_;
+  size_t free_ = 0;  // pages
+};
+
+RangePages& Pages() {
+  static RangePages* const pages = new RangePages;  // (never destroyed: ranges may outlive the statics)
+  return *pages;
+}
+
+struct RangeData {
+  size_t bytes = 0;
+  std::vector<uint8_t*> pages;
+
+  RangeData() = default;
+  RangeData(const RangeData&) = delete;
+  RangeData& operator=(const RangeData&) = delete;
+  ~RangeData() {
+    if (!pages.empty()) {
+      Pages().Give(pages);
+    }
+  }
+  size_t size() const { return bytes; }
+  size_t cost() const { return pages.size() * RangePages::kPage; }
+  void CopyTo(uint8_t* to, size_t count) const {
+    for (size_t at = 0; at < count; at += RangePages::kPage) {
+      std::memcpy(to + at, pages[at / RangePages::kPage], std::min(RangePages::kPage, count - at));
+    }
+  }
+  void CopyFrom(const uint8_t* from) {
+    for (size_t at = 0; at < bytes; at += RangePages::kPage) {
+      std::memcpy(pages[at / RangePages::kPage], from + at, std::min(RangePages::kPage, bytes - at));
+    }
+  }
+};
+
 struct RangeEntry {
   RangeKey key;
   // The bytes the disk returned. It can be shorter than `request` if the file ends earlier; it is
   // stored as is and returned as is, which is what the disk would have answered.
-  std::shared_ptr<const std::vector<uint8_t>> data;
+  std::shared_ptr<const RangeData> data;
 };
 
 std::mutex g_ranges_mutex;
 std::list<RangeEntry> g_ranges_lru;  // front = most recently used, back = least recently used
 std::unordered_map<RangeKey, std::list<RangeEntry>::iterator, RangeKeyHash> g_ranges_map;
-uint64_t g_ranges_bytes = 0;
+uint64_t g_ranges_bytes = 0;  // the pages they take (RangeData::cost)
 bool g_ranges_no_memory = false;  // turned itself off for lack of RAM: not retried
 uint64_t g_ranges_stored = 0;     // sasrt-nx (2026-11-09 night): bytes that went in (rex_io_ranges_auto_off_mb)
 
@@ -503,7 +652,7 @@ bool IsSweepAndNote(uint32_t id, uint64_t displacement, uint32_t request) {
  * and while it copies another thread may evict this entry. With the shared_ptr that only removes
  * the entry from the table; the bytes stay alive until the last reader releases them.
  */
-std::shared_ptr<const std::vector<uint8_t>> SearchRange(uint32_t id, uint64_t displacement,
+std::shared_ptr<const RangeData> SearchRange(uint32_t id, uint64_t displacement,
                                                         uint32_t request) {
   std::lock_guard lock(g_ranges_mutex);
   auto it = g_ranges_map.find(RangeKey{id, displacement, request});
@@ -518,8 +667,8 @@ std::shared_ptr<const std::vector<uint8_t>> SearchRange(uint32_t id, uint64_t di
  * Stores what the disk just returned. Called after the read, with the lock released for the whole
  * trip to the SD.
  *
- * The copy is done outside the lock: it is up to 12 MB of memcpy plus a heap allocation, and
- * neither has any reason to block another thread that only wants to look at the table.
+ * The copy is done outside the lock: it is up to 12 MB of memcpy, which has no reason to block another
+ * thread that only wants to look at the table.
  */
 constexpr uint32_t kRangeSeenSlots = 65536;
 uint64_t g_ranges_seen[kRangeSeenSlots] = {};
@@ -553,6 +702,7 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
       g_ranges_bytes = 0;
       g_ranges_inputs.store(0, std::memory_order_relaxed);
       g_ranges_bytes_live.store(0, std::memory_order_relaxed);
+      Pages().ReleaseEmpty();
       REXLOG_INFO("[io] range cache: no hit in {} MB stored, switched off ({} MB freed; rex_io_ranges_auto_off_mb)",
                   g_ranges_stored >> 20, had);
       return;
@@ -576,53 +726,51 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
     }
   }
 
-  std::shared_ptr<std::vector<uint8_t>> copy;
-  try {
-    copy = std::make_shared<std::vector<uint8_t>>(data, data + bytes);
-  } catch (const std::bad_alloc&) {
-    // If the console does not have that RAM, the cache turns off and is not retried. The game keeps
-    // reading from disk as usual: it can never bring the process down for lack of memory.
-    uint64_t had = 0;
-    {
-      std::lock_guard lock(g_ranges_mutex);
-      had = g_ranges_bytes >> 20;
-      g_ranges_no_memory = true;
-      g_ranges_map.clear();
-      g_ranges_lru.clear();
-      g_ranges_bytes = 0;
-    }
-    g_ranges_inputs.store(0, std::memory_order_relaxed);
-    g_ranges_bytes_live.store(0, std::memory_order_relaxed);
-    REXLOG_WARN("[io] range cache: out of memory, switching it off (it was at {} MB). The game keeps reading "
-                "from disk as before",
-                had);
-    return;
-  }
-
   const size_t cap = size_t(REXCVAR_GET(masseffect_io_ranges_mb)) * 1024u * 1024u;
-  std::vector<std::shared_ptr<const std::vector<uint8_t>>> evicted;
-  {
-    std::lock_guard lock(g_ranges_mutex);
-    const RangeKey key{id, displacement, request};
-    if (g_ranges_map.find(key) != g_ranges_map.end()) {
-      return;  // another thread asked for the same range and got there first: its copy is just as good
-    }
-    g_ranges_lru.push_front(RangeEntry{key, std::move(copy)});
-    g_ranges_map.emplace(key, g_ranges_lru.begin());
-    g_ranges_bytes += bytes;
-    g_ranges_stored += bytes;  // sasrt-nx (2026-11-09 night)
-
-    // O(1) LRU eviction from tail while over byte or entry cap (never evict the newly inserted front entry).
+  const size_t cost = RangePages::CostOf(bytes);
+  // O(1) LRU eviction from tail while over byte or entry cap, before the new range's pages are taken: it gets the old ones'.
+  const auto make_room = [&](std::vector<std::shared_ptr<const RangeData>>& evicted) {  // (under the lock)
     constexpr size_t kMaxRangeEntries = 32768;
-    while ((g_ranges_bytes > cap || g_ranges_lru.size() > kMaxRangeEntries) && g_ranges_lru.size() > 1) {
+    while ((g_ranges_bytes + cost > cap || g_ranges_lru.size() >= kMaxRangeEntries) && !g_ranges_lru.empty()) {
       auto& oldest = g_ranges_lru.back();
-      const uint64_t old_bytes = oldest.data ? oldest.data->size() : 0;
+      const uint64_t old_bytes = oldest.data ? oldest.data->cost() : 0;
       g_ranges_bytes -= std::min<uint64_t>(old_bytes, g_ranges_bytes);
       g_ranges_map.erase(oldest.key);
       evicted.push_back(std::move(oldest.data));
       g_ranges_lru.pop_back();
       g_ranges_evictions.fetch_add(1, std::memory_order_relaxed);
     }
+  };
+  {
+    std::vector<std::shared_ptr<const RangeData>> evicted;  // their pages go back outside the lock
+    std::lock_guard lock(g_ranges_mutex);
+    make_room(evicted);
+  }
+
+  auto copy = std::make_shared<RangeData>();
+  if (!Pages().Take(bytes, copy->pages)) {
+    // No memory for another piece: this range is not kept, those that are stay. (The memory governor trims the cache when it has to.)
+    static std::atomic<uint32_t> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+      REXLOG_WARN("[io] range cache: no memory for another piece; a range of {} KB is not kept", bytes >> 10);
+    }
+    return;
+  }
+  copy->bytes = bytes;
+  copy->CopyFrom(data);
+
+  std::vector<std::shared_ptr<const RangeData>> evicted;
+  {
+    std::lock_guard lock(g_ranges_mutex);
+    const RangeKey key{id, displacement, request};
+    if (g_ranges_map.find(key) != g_ranges_map.end()) {
+      return;  // another thread asked for the same range and got there first: its copy is just as good
+    }
+    make_room(evicted);  // (what other threads stored meanwhile)
+    g_ranges_lru.push_front(RangeEntry{key, std::move(copy)});
+    g_ranges_map.emplace(key, g_ranges_lru.begin());
+    g_ranges_bytes += cost;
+    g_ranges_stored += bytes;  // sasrt-nx (2026-11-09 night)
     g_ranges_inputs.store(g_ranges_lru.size(), std::memory_order_relaxed);
     g_ranges_bytes_live.store(g_ranges_bytes, std::memory_order_relaxed);
   }
@@ -630,23 +778,42 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
 }  // namespace
 
 uint64_t TrimRangeCache(uint64_t keep_bytes) {  // sasrt-nx (2026-11-09): host_path_file.h
-  std::vector<std::shared_ptr<const std::vector<uint8_t>>> gone;  // freed outside the lock
-  uint64_t freed = 0;
+  uint64_t dropped = 0;
   {
+    std::vector<std::shared_ptr<const RangeData>> gone;  // freed outside the lock
     std::lock_guard lock(g_ranges_mutex);
-    while (g_ranges_bytes > keep_bytes && !g_ranges_lru.empty()) {
-      auto& oldest = g_ranges_lru.back();
-      const uint64_t bytes = oldest.data ? oldest.data->size() : 0;
+    const auto drop = [&](std::list<RangeEntry>::iterator entry) {
+      const uint64_t bytes = entry->data ? entry->data->cost() : 0;
       g_ranges_bytes -= std::min<uint64_t>(bytes, g_ranges_bytes);
-      freed += bytes;
-      g_ranges_map.erase(oldest.key);
-      gone.push_back(std::move(oldest.data));
-      g_ranges_lru.pop_back();
+      dropped += bytes;
+      g_ranges_map.erase(entry->key);
+      gone.push_back(std::move(entry->data));
+      return g_ranges_lru.erase(entry);
+    };
+    while (g_ranges_bytes > keep_bytes && !g_ranges_lru.empty()) {
+      drop(std::prev(g_ranges_lru.end()));
+    }
+    // The pages of those that are left lie all over the pieces: the pieces that are to go take theirs with them.
+    if (const std::vector<uint8_t*> leaving = Pages().Beyond(keep_bytes); !leaving.empty()) {
+      const auto lies_there = [&](const RangeEntry& entry) {
+        for (const uint8_t* page : entry.data->pages) {
+          for (const uint8_t* base : leaving) {
+            if (page >= base && page < base + RangePages::kPiece) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+      for (auto entry = g_ranges_lru.begin(); entry != g_ranges_lru.end();) {
+        entry = lies_there(*entry) ? drop(entry) : std::next(entry);
+      }
     }
     g_ranges_inputs.store(g_ranges_lru.size(), std::memory_order_relaxed);
     g_ranges_bytes_live.store(g_ranges_bytes, std::memory_order_relaxed);
   }
-  return freed;
+  const uint64_t given = Pages().ReleaseEmpty();
+  return given ? given : dropped;
 }
 
 StatsRanges ReadStatsRanges() {
@@ -924,7 +1091,7 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
     if (eligible_range) {
       if (auto data = SearchRange(cache_id_, byte_offset, uint32_t(request))) {
         const size_t n = std::min(data->size(), request);
-        std::memcpy(buffer.data(), data->data(), n);
+        data->CopyTo(buffer.data(), n);
         *out_bytes_read = n;
         g_ranges_hits.fetch_add(1, std::memory_order_relaxed);
         g_ranges_bytes_ram.fetch_add(n, std::memory_order_relaxed);
@@ -961,7 +1128,7 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
     if (eligible_range) {
       if (auto data = SearchRange(cache_id_, byte_offset, uint32_t(request))) {
         const size_t n = std::min(data->size(), request);
-        std::memcpy(buffer.data(), data->data(), n);
+        data->CopyTo(buffer.data(), n);
         *out_bytes_read = n;
         g_ranges_hits.fetch_add(1, std::memory_order_relaxed);
         g_ranges_bytes_ram.fetch_add(n, std::memory_order_relaxed);
@@ -999,7 +1166,7 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
     // shared_ptr keeps the data alive even if another thread evicts this entry while we copy.
     if (auto data = SearchRange(cache_id_, byte_offset, uint32_t(request))) {
       const size_t n = std::min(data->size(), request);
-      std::memcpy(buffer.data(), data->data(), n);
+      data->CopyTo(buffer.data(), n);
       *out_bytes_read = n;
       g_ranges_hits.fetch_add(1, std::memory_order_relaxed);
       g_ranges_bytes_ram.fetch_add(n, std::memory_order_relaxed);

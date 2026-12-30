@@ -23,6 +23,9 @@
  *
  * The cost: the loader's copy can't be given back (it's in the middle of the heap, with .data after it), so the text and
  * read-only data take their size again in memory, about 60 MB.
+ * Watch Dogs (2026-12-26): 172 MB there, and 322 MB with the data, which is why its port had this off. But after the swap the
+ * loader's copy is plain memory again that belongs to no one: RexCodeBlocksLeft hands it out, and guest_memory_switch.cpp puts the
+ * game's own memory there. So it costs nothing. And a start that dies with it is not repeated: see kTryFile.
  *
  * An emulator runs NROs without a loader, as CodeStatic memory, which can't be unmapped. There the code stays where it is
  * and the swap is tested on pages of its own instead.
@@ -148,6 +151,10 @@ const u32 kStub[] = {
 
 char g_status[320] = "[code blocks] did not run";  // (ssasr-nx L24: 220 -> 320, the data's part)
 
+// Watch Dogs (2026-12-26): the loader's copy after the swap (RexCodeBlocksLeft).
+u64 g_left_at = 0, g_left_size = 0;
+bool g_swapped = false;
+
 struct CodePage {
   void* heap;
   void* va;
@@ -190,17 +197,21 @@ u64 Blocks(u64 va, u64 size) {
   return hi > lo ? (hi - lo) / kBlock : 0;
 }
 
-// renut-ultimate: the key's line holds the word ("false" or "true").
-bool TomlSays(const char* key, const char* word) {
+// The path of a file next to the NRO.
+bool PathBeside(const char* name, char (&path)[FS_MAX_PATH]) {
   if (__system_argc < 1 || !__system_argv || !__system_argv[0]) return false;
   const char* nro = __system_argv[0];
   const char* bar = strrchr(nro, '/');
   if (!bar) return false;
+  const int n = snprintf(path, sizeof(path), "%s%.*s%s", strchr(nro, ':') ? "" : "sdmc:", static_cast<int>(bar - nro + 1), nro, name);
+  return n > 0 && static_cast<size_t>(n) < sizeof(path);
+}
+
+// renut-ultimate: the key's line holds the word ("false" or "true").
+bool TomlSays(const char* key, const char* word) {
   char path[FS_MAX_PATH];
   // ssasr-nx (2026-11-25): the port's toml name (app/CMakeLists.txt REX_SWITCH_TOML_NAME); katamari-nx's by default.
-  const int n = snprintf(path, sizeof(path), "%s%.*s" REX_SWITCH_TOML_NAME, strchr(nro, ':') ? "" : "sdmc:",
-                         static_cast<int>(bar - nro + 1), nro);
-  if (n <= 0 || static_cast<size_t>(n) >= sizeof(path)) return false;
+  if (!PathBeside(REX_SWITCH_TOML_NAME, path)) return false;
   FILE* f = fopen(path, "r");
   if (!f) return false;
   bool off = false;
@@ -257,6 +268,63 @@ void SelfTest(Handle proc) {
 }
 
 bool TurnedOffInToml(const char* key) { return TomlSays(key, "false"); }
+
+/*
+ * Watch Dogs (2026-12-26): a start that dies with the swap must not be repeated by the next one: the player may have no PC at hand to
+ * turn it off. A file next to the NRO holds how the last tries went, in its first letter:
+ *   none  not in question: written as '1' before the swap, and removed once the game ran (RexCodeBlocksProven)
+ *   '1'   the last try did not get that far: this start leaves the code where it is, and once it ran makes an 'r' of it
+ *   'r'   one more try, as '2' (the first may only have been closed within its first half minute)
+ *   '2'   that one failed too: off for good. Whoever wants it tried again removes the file.
+ */
+constexpr char kTryFile[] = "code_blocks.try";
+char g_try = 0;  // what lies in the file now (0: no file, or none of this start's business)
+
+bool WriteTry(char state) {
+  char path[FS_MAX_PATH];
+  FILE* f = PathBeside(kTryFile, path) ? fopen(path, "w") : nullptr;
+  if (!f) return false;
+  fprintf(f, "%c  (how the program's move to large pages went: sdk/src/ui/switch_code_blocks.cpp)\n", state);
+  g_try = state;
+  return fclose(f) == 0;
+}
+
+/* False: not to be tried now (g_status says why). */
+bool TryAllowed() {
+  char path[FS_MAX_PATH];
+  if (!PathBeside(kTryFile, path)) {
+    snprintf(g_status, sizeof(g_status), "[code blocks] left where it is: no place for %s", kTryFile);
+    return false;
+  }
+  int last = 0;
+  if (FILE* f = fopen(path, "r")) {
+    last = fgetc(f);
+    fclose(f);
+    if (last != 'r') {
+      g_try = last == '1' ? '1' : '2';
+      snprintf(g_status, sizeof(g_status), "[code blocks] off: %s with them did not get through its first half minute (%s)",
+               g_try == '1' ? "the last start" : "the second start too", path);
+      return false;
+    }
+  }
+  if (!WriteTry(last == 'r' ? '2' : '1')) {
+    snprintf(g_status, sizeof(g_status), "[code blocks] left where it is: %s could not be written", kTryFile);
+    return false;
+  }
+  return true;
+}
+
+/* The game ran, or was closed in good order. */
+void TryProven(bool swapped) {
+  char path[FS_MAX_PATH];
+  if (swapped && g_try && PathBeside(kTryFile, path)) {
+    remove(path);
+    g_try = 0;
+  } else if (!swapped && g_try == '1') {
+    WriteTry('r');
+    g_try = 0;
+  }
+}
 
 void Apply(Handle proc, bool with_data) {
   const u64 text_va = reinterpret_cast<u64>(&_start);
@@ -371,6 +439,20 @@ void Apply(Handle proc, bool with_data) {
   const u32 rc = reinterpret_cast<u32 (*)(Args*)>(stub.va)(&a);
   UnmapCodePage(proc, stub);
   if (rc != 0) return skip("the kernel refused the swap", rc);
+  g_swapped = true;
+  // The loader's copy, whole again: only if the kernel agrees that all of it is plain memory.
+  {
+    const u64 end = heap_base + size_all;
+    u64 at = heap_base;
+    MemoryInfo left = {};
+    while (at < end && R_SUCCEEDED(svcQueryMemory(&left, &page_info, at)) && (left.type & 0xFF) == MemType_Heap && left.perm == Perm_Rw &&
+           left.attr == 0)
+      at = left.addr + left.size;
+    if (at >= end) {
+      g_left_at = heap_base;
+      g_left_size = size_all;
+    }
+  }
   snprintf(g_status, sizeof(g_status),
            "[code blocks] text %llu KB and read-only data %llu KB%s now on a copy in line with 2 MB blocks: room for %llu and "
            "%llu blocks%s (0x%llX, copy 0x%llX)",
@@ -400,11 +482,24 @@ __attribute__((constructor(101))) void RexCodeBlocksInit() {
     snprintf(g_status, sizeof(g_status), "[code blocks] off (banjo_code_blocks = false)");
     return;
   }
+  if (!TryAllowed()) return;
   Apply(proc, !TurnedOffInToml("ssasr_code_blocks_data"));  // on unless the toml says false (the user, 2026-11-27)
+  if (!g_swapped) TryProven(true);  // refused, nothing was moved: nothing to prove, and the next start may ask again
 }
 
 }  // namespace
 
 extern "C" const char* RexCodeBlocksStatus(void) { return g_status; }
+
+// Watch Dogs (2026-12-26): the memory the swap left over, once: the caller's from then on (guest_memory_switch.cpp). 0: none.
+extern "C" size_t RexCodeBlocksLeft(void** at) {
+  *at = reinterpret_cast<void*>(g_left_at);
+  const size_t size = g_left_size;
+  g_left_at = g_left_size = 0;
+  return size;
+}
+
+// The game showed pictures for half a minute (present.cpp), or was closed in good order before that (windowed_app_context_switch.cpp).
+extern "C" void RexCodeBlocksProven(void) { TryProven(g_swapped); }
 
 #endif  // __SWITCH__

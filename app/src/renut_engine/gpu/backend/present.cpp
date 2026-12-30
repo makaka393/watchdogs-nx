@@ -106,6 +106,10 @@ bool SsasrPresentComputeOn();
 bool SsasrPresentComputeCheckOn();
 #endif
 
+#if defined(__SWITCH__)
+extern "C" void RexCodeBlocksProven(void);  // sdk/src/ui/switch_code_blocks.cpp
+#endif
+
 namespace renut::gpu {
 
 void S4QueueFile(std::filesystem::path path, std::vector<uint8_t> bytes);  // render/draw.cpp (s4ep2_frame_capture)
@@ -888,6 +892,12 @@ inline bool PresentCpuAcquireOn() {
 // Records the back-buffer pass and presents. Caller holds s.mutex.
 void PresentLocked(VideoState &s, const PresentImage *image) {
   g_present_staged = false;
+#if defined(__SWITCH__)
+  // Watch Dogs (2026-12-26): half a minute of pictures: not a start that died with its code on large pages (switch_code_blocks.cpp).
+  static uint32_t pictures = 0;
+  if (pictures < 900 && ++pictures == 900)
+    RexCodeBlocksProven();
+#endif
   // Logs, once, why the GPU stopped if an earlier submission faulted.
   ReportDeviceLost(s.device.get());
   PresentImage diag_image;

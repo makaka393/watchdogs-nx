@@ -18,6 +18,8 @@
 
 #include "rex/ui/switch_saltynx.h"
 
+extern "C" void RexCodeBlocksProven(void);  // switch_code_blocks.cpp
+
 namespace rex::ui {
 
 namespace {
@@ -139,6 +141,7 @@ void SwitchWindowedAppContext::OnAppletHook(int hook_type) {
       break;
     case AppletHookType_OnExitRequest:
       REXLOG_INFO("Switch: exit requested");
+      RexCodeBlocksProven();  // closed in good order, not died (switch_code_blocks.cpp)
       break;
     default:
       break;

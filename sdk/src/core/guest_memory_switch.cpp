@@ -10,6 +10,7 @@
 #include <switch.h>
 
 #include <algorithm>
+#include <bitset>
 #include <memory>  // ssasr-nx (2026-11-27): the TLB test's heap line
 #include <map>
 #include <set>
@@ -489,10 +490,72 @@ void UnmapChunkFromViews(State& s, const Chunk& c) {
     }
 }
 
+/*
+ * The chunks' memory (Watch Dogs, 2026-12-25): blocks of 2 MB out of slabs of 32 MB. A chunk has to begin on a 2 MB boundary, and
+ * the heap's next block begins 16 bytes after the last one's end, so memalign left a hole of nearly 2 MB before every chunk it
+ * gave: 128 holes, 262 MB of the heap that no other chunk fits into. Under State's mutex.
+ * The first slab (2026-12-26) is what moving the program onto large pages left over, if it was moved: the loader's copy of it, which
+ * no one else can use (RexCodeBlocksLeft).
+ */
+constexpr size_t kSlabBlocks = 16;   /* of a slab out of the heap */
+constexpr size_t kMostBlocks = 256;  /* of the left-over one: Watch Dogs has 161 (322 MB) */
+struct Slab {
+    uint8_t* base;
+    size_t blocks;
+    std::bitset<kMostBlocks> used;
+};
+std::vector<Slab>& Slabs() {
+    static std::vector<Slab> slabs;
+    return slabs;
+}
+
+void AddLeftOver(void* at, size_t size) {
+    const uintptr_t from = AlignUp(reinterpret_cast<uintptr_t>(at), kBlockSize);
+    const uintptr_t to = AlignDown(reinterpret_cast<uintptr_t>(at) + size, kBlockSize);
+    if (at && to > from)
+        Slabs().insert(Slabs().begin(), {reinterpret_cast<uint8_t*>(from), std::min((to - from) / kBlockSize, kMostBlocks), {}});
+}
+
+void* TakeFrom(Slab& slab, size_t blocks) {
+    for (size_t at = 0, run = 0; at + blocks <= slab.blocks; at += run + 1) {
+        run = 0;
+        while (run < blocks && !slab.used[at + run]) ++run;
+        if (run < blocks) continue;
+        for (size_t i = 0; i < blocks; ++i) slab.used.set(at + i);
+        return slab.base + at * kBlockSize;
+    }
+    return nullptr;
+}
+
+void* TakeBacking(size_t align, size_t sz) {
+    if (align != kBlockSize || sz % kBlockSize != 0) return memalign(align, sz);
+    const size_t blocks = sz / kBlockSize;
+    for (Slab& slab : Slabs())
+        if (void* p = TakeFrom(slab, blocks)) return p;
+    if (blocks <= kSlabBlocks / 2) {
+        if (void* base = memalign(kBlockSize, kSlabBlocks * kBlockSize)) {
+            Slabs().push_back({static_cast<uint8_t*>(base), kSlabBlocks, {}});
+            return TakeFrom(Slabs().back(), blocks);
+        }
+    }
+    return memalign(align, sz);  /* large, or no room for a slab: as it was */
+}
+
+void GiveBacking(void* backing, size_t sz) {
+    uint8_t* const p = static_cast<uint8_t*>(backing);
+    for (Slab& slab : Slabs()) {
+        if (p < slab.base || p >= slab.base + slab.blocks * kBlockSize) continue;
+        const size_t at = size_t(p - slab.base) / kBlockSize;
+        for (size_t i = 0; i < sz / kBlockSize; ++i) slab.used.reset(at + i);
+        return;
+    }
+    free(backing);
+}
+
 void ReleaseChunk(const Chunk& c) {
     svcUnmapProcessCodeMemory(Proc(), reinterpret_cast<u64>(c.shadow),
                               reinterpret_cast<u64>(c.backing), c.length);
-    free(c.backing);
+    GiveBacking(c.backing, c.length);
 }
 
 }  // namespace
@@ -690,7 +753,7 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
         const size_t align = (sz >= kBlockSize && (cur & (kBlockSize - 1)) == 0)
                                  ? kBlockSize : kPageSize;
 
-        void* backing = memalign(align, sz);
+        void* backing = TakeBacking(align, sz);
         if (!backing) {
             s.last_result = REX_GM_ERR_NOMEM;
             return false;
@@ -718,12 +781,12 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
         }
 
         if (!shadow) {
-            free(backing);
+            GiveBacking(backing, sz);
             s.last_result = REX_GM_ERR_NOCODEVA;
             return false;
         }
         if (R_FAILED(rc)) {
-            free(backing);
+            GiveBacking(backing, sz);
             s.last_result = rc;
             return false;
         }
@@ -738,7 +801,7 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
         if (R_FAILED(rc)) {
             svcUnmapProcessCodeMemory(Proc(), reinterpret_cast<u64>(shadow),
                                       reinterpret_cast<u64>(backing), sz);
-            free(backing);
+            GiveBacking(backing, sz);
             s.last_result = rc;
             return false;
         }
@@ -1123,6 +1186,15 @@ void CodeAddresses(u64 va, u64 size, bool rets, std::vector<uintptr_t>& scattere
 }  // namespace
 
 extern "C" void RexGmSetWindowBlocks(bool on) { g_window_blocks = on; }
+
+/* Before the first commit. Returns the bytes it can use of them. */
+extern "C" size_t RexGmGiveMemory(void* at, size_t size) {
+    State& s = S();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    const size_t before = Slabs().size();
+    AddLeftOver(at, size);
+    return Slabs().size() > before ? Slabs().front().blocks * kBlockSize : 0;
+}
 
 extern "C" void RexGmLatencyTest(void (*emit)(const char*)) {
     State& s = S();

@@ -56,6 +56,10 @@ REXCVAR_DEFINE_INT32(banjo_renut_heap_walk_every, 0, "Nuts&Bolts/Debug",
                      "1: every report (as before); 0: never.")
     .range(0, 1000);
 
+#if defined(__SWITCH__)
+__attribute__((weak)) void WdHeapCensusReport();
+#endif
+
 namespace renut::gpu {
 
 namespace {
@@ -113,6 +117,10 @@ void MaybeReportMemory() {
     return;
   last = now;
 
+#if defined(__SWITCH__)
+  if (WdHeapCensusReport)  // a test build's (WD_HEAP_CENSUS, src/profiler/heap_census_switch.cpp)
+    WdHeapCensusReport();
+#endif
   // Outside State().mutex: the recording lock is never taken inside it.
   const CommandBufferMemory commands = CommandBufferMemoryUsage();
 
