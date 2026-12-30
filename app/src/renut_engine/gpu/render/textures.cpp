@@ -204,6 +204,21 @@ std::unordered_map<u32, std::array<HostTexture *, 2>> g_resolve_targets_previous
 // stash displaced targets per VA so swapping back reuses the existing host image instead of retiring/recreating.
 std::unordered_map<u32, std::vector<std::unique_ptr<HostTexture>>> g_resolve_va_stash;
 size_t g_resolve_va_stash_count = 0;
+// The other half of the stash above (2026-12-25, a haze over the whole screen now and then): a read through such a header of an image
+// that is in the stash by then. "The header's own texture" meant any resolve destination with its address, so the read was refused
+// and got a texture made from guest memory, which no resolve writes: the quarter-size effect images (288x162) that the game draws and
+// reads through one header, whenever smoke or steam is near.
+REXCVAR_DEFINE_BOOL(watchdogs_resolve_stash_reads, true, "WatchDogs/Graphics",
+                    "A texture read whose header the game has used for another image since finds its resolved picture (in the stash "
+                    "of displaced destinations) instead of a texture made from guest memory. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool ResolveStashReadsOn() {
+  static const bool on = REXCVAR_GET(watchdogs_resolve_stash_reads);
+  return on;
+}
+// For the ten-second line: reads answered by the page's latest destination of the same header, reads answered from the stash, and
+// textures still made from guest memory over a resolve's.
+std::atomic<uint64_t> g_stash_reads_page{0}, g_stash_reads_stash{0}, g_made_over_resolve{0}, g_over_resolve_frames{0};
 constexpr size_t kMaxResolveStashPerVa = 8;
 constexpr size_t kMaxResolveStashTotal = 32;
 
@@ -1564,10 +1579,35 @@ HostTexture *ResolvedAlias(u32 texture_va, const TextureFetch &fetch, const u32 
   if (it == g_resolve_targets.end())
     return nullptr;
   HostTexture *resolved = it->second;
-  if (resolved->guest_va == texture_va || !resolved->texture)
+  if (!resolved->texture)
     return nullptr;
-  if (SameDataOrTwin(resolved->desc, desc))  // fable2-nx: or its _AS_16_16_16_16 twin
+  if (resolved->guest_va == texture_va) {
+    // The header's own texture: the caller finds it in its slot. Unless the slot holds another image the game has described
+    // through the header since (watchdogs_resolve_stash_reads).
+    if (!ResolveStashReadsOn() || TextureSlot(texture_va).get() == resolved)
+      return nullptr;
+    if (SameDataOrTwin(resolved->desc, desc)) {
+      g_stash_reads_page.fetch_add(1, std::memory_order_relaxed);
+      return resolved;
+    }
+  } else if (SameDataOrTwin(resolved->desc, desc)) {  // fable2-nx: or its _AS_16_16_16_16 twin
     return resolved;
+  }
+  // The page's latest destination is another image: what this header's own resolve of this description made, if the stash has it.
+  if (ResolveStashReadsOn() && !(resolved->words && DepthWordsSource(fetch) == resolved)) {
+    const auto &own = TextureSlot(texture_va);
+    if (!own || !own->gpu_written || !SameDataOrTwin(own->desc, desc)) {
+      if (auto st = g_resolve_va_stash.find(texture_va); st != g_resolve_va_stash.end()) {
+        for (size_t i = st->second.size(); i-- > 0;) {
+          HostTexture *kept = st->second[i].get();
+          if (kept && kept->texture && kept->gpu_written && SameDataOrTwin(kept->desc, desc)) {
+            g_stash_reads_stash.fetch_add(1, std::memory_order_relaxed);
+            return kept;
+          }
+        }
+      }
+    }
+  }
   // blur-nx (2026-11-10, port 76; its key 211: blur_renut_expand_alias): an EXPAND resolve sampled as its FLOAT twin, or
   // the other way (16_EXPAND / 16_FLOAT, 16_16_ / 16_16_FLOAT, 16_16_16_16_ / 16_16_16_16_FLOAT): the same memory, size,
   // endianness and dimension, only the format field differs, and the reference reads both as half floats (the SDK's
@@ -2975,6 +3015,14 @@ std::string ResolveRemakeReport() {
   const uint64_t by_idle = g_rt_released_idle.exchange(0, std::memory_order_relaxed);
   const uint64_t by_cold = g_rt_released_cold.exchange(0, std::memory_order_relaxed);
   std::string pool = Video::TexturePoolReportLocked();
+  const uint64_t page_reads = g_stash_reads_page.exchange(0, std::memory_order_relaxed);
+  const uint64_t stash_reads = g_stash_reads_stash.exchange(0, std::memory_order_relaxed);
+  const uint64_t made_over = g_made_over_resolve.exchange(0, std::memory_order_relaxed);
+  const uint64_t over_frames = g_over_resolve_frames.exchange(0, std::memory_order_relaxed);
+  if (page_reads || stash_reads || made_over || over_frames)
+    pool += fmt::format("{}reads of an image whose header was used again (watchdogs_resolve_stash_reads): {} its page's latest, {} "
+                        "from the stash; {} textures made from guest memory over a resolve, {} frames that sampled one",
+                        pool.empty() ? "" : "; ", page_reads, stash_reads, made_over, over_frames);
   if (!total && pool.empty())
     return {};
   return fmt::format("resolve destinations made: {} (none at the address {}, a texture there {}, another fetch "
@@ -3425,20 +3473,38 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     // banjo-nx (2026-10-18, the colour flashes): memory a resolve wrote, sampled as other data than the resolve's
     // (ResolvedAlias said no) and not as its depth words: this texture is made from guest memory, which only has what
     // the CPU wrote there.
+    bool over_resolve = false;
     if (!depth_source && !stacked_source && !tiled_source) {
       auto it = g_resolve_targets.find(fetch.BasePage());
       if (it != g_resolve_targets.end() && it->second && it->second->texture) {
+        over_resolve = true;
         static uint32_t logged = 0;
         const HostTexture &r = *it->second;
+        g_made_over_resolve.fetch_add(1, std::memory_order_relaxed);
         if (logged++ < 64)
           RGPU_WARN("[flash] frame {}: texture {:08X} (format {}) made from guest memory over resolve destination "
                     "{:08X} ({}x{} format {}; desc {:08X} {:08X} {:08X} vs {:08X} {:08X} {:08X})",
                     g_frame, texture_va, u32(fetch.Format()), r.guest_va, r.width, r.height, u32(r.guest_format),
                     r.desc[1], r.desc[2], r.desc[5], desc[1], desc[2], desc[5]);
+        if (logged <= 24) {  // the resolves of the last frames that look like the image wanted, wherever they went
+          std::string like;
+          const auto note = [&](const HostTexture *h, const char *where) {
+            if (h && h->texture && h->gpu_written && g_frame - h->used_frame < 8 && (h->desc[2] == desc[2] || h->guest_va == texture_va))
+              like += fmt::format(" {:08X}{} {}x{} f{} page {:05X} {} frames ago;", h->guest_va, where, h->width, h->height,
+                                  u32(h->guest_format), h->desc[1] >> 12, g_frame - h->used_frame);
+          };
+          for (const auto &[page, h] : g_resolve_targets)
+            note(h, "");
+          for (const auto &[va, kept] : g_resolve_va_stash)
+            for (const auto &h : kept)
+              note(h.get(), " (stash)");
+          RGPU_WARN("[flash]   alike:{}", like);
+        }
       }
     }
     slot = std::make_unique<HostTexture>();
     slot->guest_va = texture_va;
+    slot->over_resolve = over_resolve;
     std::memcpy(slot->desc, desc, sizeof(desc));
     const bool create_rt = tiled_source != nullptr;
     const plume::RenderFormat create_fmt =
@@ -3460,6 +3526,12 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
   }
   HostTexture &t = *slot;
+  if (t.over_resolve && !t.gpu_written) [[unlikely]] {  // frames that sampled one, not only the frame that made it
+    static uint64_t last = 0;
+    if (last != g_frame)
+      g_over_resolve_frames.fetch_add(1, std::memory_order_relaxed);
+    last = g_frame;
+  }
   if (banjo::renut_gpu::ResolveTraceOn() && t.gpu_written && t.trace_frame != g_frame) {
     t.trace_frame = g_frame;  // banjo-nx (package 28): banjo_renut_diag_resolve_trace
     RGPU_INFO("[trace] sample resolved {:08X} ({}x{} levels {} fmt {})", texture_va, t.width, t.height,

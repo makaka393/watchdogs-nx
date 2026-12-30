@@ -109,6 +109,7 @@ struct HostTexture {
   uint64_t checked_frame = 0;
   // The last frame it was bound or resolved into (EvictIdleTexturesLocked).
   uint64_t used_frame = 0;
+  bool over_resolve = false;  // made from guest memory where the last writer was a resolve (watchdogs_resolve_stash_reads' count)
   // Linear (CPU-written) textures, see BindTextureLocked:
   bool unlocked = false;       // D3D::UnlockResource since the last check
   uint64_t unlock_frame = 0;   // frame of the last unlock
