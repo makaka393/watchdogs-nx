@@ -494,6 +494,8 @@ def main():
     # Watch Dogs (2026-12-25): the game's loops that wait by reading memory alone rest between two looks, else they can hold
     # every core of the console and the game stands still. Last of all: it changes no line's number and nothing above knows it.
     run(tool('poll_turns.py'), gen)
+    # Watch Dogs (2026-12-30): the game's setjmp / longjmp, so that a script error does not end the game. No line's number changes.
+    run(tool('script_errors.py'), gen)
     config = open(os.path.join(APP, 'renut_config.toml'), encoding='utf-8').read()
     extras = [name for key, name in (('non_volatile_as_local', 'non-volatile locals'), ('non_argument_as_local', 'non-argument locals'),
                                      ('fp_mode_lookahead', 'fp mode lookahead'), ('div_inline', 'CPU rounds 1-3'))

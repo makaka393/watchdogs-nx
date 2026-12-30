@@ -303,6 +303,7 @@ set(RENUT_SOURCES
     # native copies of hot game functions (banjo_hot_guest.cpp and its shards)
     src/cpu/banjo_hot_guest.cpp
     src/cpu/watchdogs_wave38_natives.cpp
+    src/cpu/watchdogs_script_errors.cpp
     ${BANJO_HOT_SHARD_FILES}  # BANJO_HOT_SHARD_COUNT, above
     src/profiler/banjo_pc_profiler.cpp
     # PNG captures of the presented game image (nfsmw_captura_cada_s), from nfsmw-nx: for testing.
@@ -320,6 +321,7 @@ if(REXGLUE_PLATFORM_SWITCH)
         # Unleashed's sampling CPU profiler and stall watchdog (libnx only).
         src/profiler/cpu_profiler_switch.cpp
         src/profiler/stall_watch_switch.cpp
+        src/profiler/heap_census_switch.cpp
         # PGO profile collection (BANJO_PGO=generate; empty otherwise). From sa2-nx.
         src/banjo_pgo.cpp)
 else()
@@ -1213,6 +1215,20 @@ if(REXGLUE_PLATFORM_SWITCH)
     # Link map: which object each function came from, for ranking the profiler's samples per function
     # (tools/switch-cpu-profile.py). It must come from the same build as the NRO that was profiled.
     target_link_options(renut PRIVATE "LINKER:-Map=${CMAKE_BINARY_DIR}/renut.map")
+    option(WD_HEAP_CENSUS "Switch, a test build: the memory report names who holds the heap (src/profiler/heap_census_switch.cpp)" OFF)
+    if(WD_HEAP_CENSUS)
+        set_property(SOURCE src/profiler/heap_census_switch.cpp src/blur_small_alloc.cpp APPEND PROPERTY COMPILE_DEFINITIONS WD_HEAP_CENSUS)
+        target_link_options(renut PRIVATE
+            "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=memalign,--wrap=aligned_alloc,--wrap=posix_memalign,--wrap=free,--wrap=av_malloc,--wrap=av_mallocz,--wrap=av_realloc")
+    endif()
+    # Empty bytes at the front of every thread's data, for the emulator's sake (src/tls_front.S). In the link options, as they come
+    # before the objects: the first .tdata is the front.
+    add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/tls_front.o"
+        COMMAND ${CMAKE_CXX_COMPILER} -x assembler-with-cpp -c "${CMAKE_CURRENT_SOURCE_DIR}/src/tls_front.S" -o "${CMAKE_BINARY_DIR}/tls_front.o"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/tls_front.S" VERBATIM)
+    add_custom_target(renut_tls_front DEPENDS "${CMAKE_BINARY_DIR}/tls_front.o")
+    add_dependencies(renut renut_tls_front)
+    target_link_options(renut BEFORE PRIVATE "${CMAKE_BINARY_DIR}/tls_front.o" "LINKER:--undefined=rex_tls_front")
     # katamari-nx (2026-11-02, the user: only these settings in the toml, the rest hardcoded; sa2-nx's design): the fixed
     # settings compiled in (src/renut_app.h BuiltInConfig), and the player's katamari.toml, written next to the NRO when
     # it is missing (DefaultConfigFile). KATAMARI_BUILTIN_CONFIG=OFF: test builds that read a full renut.toml.
@@ -1269,7 +1285,7 @@ if(REXGLUE_PLATFORM_SWITCH)
     rexglue_switch_add_nro(renut
         NAME "${RENUT_GAME_NAME}"  # port 193: set once, above
         AUTHOR "Bánh Mì, makaka393"
-        VERSION "1.1.0"
+        VERSION "1.2.0"
         ${RENUT_ICON_ARG})
 endif()
 
