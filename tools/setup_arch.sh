@@ -7,7 +7,7 @@ set -euo pipefail
 [ "$(id -u)" = 0 ] || exec sudo bash "$0"
 command -v pacman > /dev/null || { echo "this script is for Arch Linux (pacman)"; exit 1; }
 
-HOST=(clang cmake ninja git python python-numpy xxhash glslang pkgconf libx11 wayland)
+HOST=(clang cmake ninja make git python python-numpy xxhash glslang pkgconf libx11 wayland)
 SWITCH=(devkita64-gcc devkita64-cmake libnx deko3d uam general-tools switch-cmake switch-tools switch-pkg-config
   switch-libopus switch-zlib)
 if pacman -Qq "${HOST[@]}" "${SWITCH[@]}" > /dev/null 2>&1; then exit 0; fi

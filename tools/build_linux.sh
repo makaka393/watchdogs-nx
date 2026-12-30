@@ -41,7 +41,8 @@ else
   [ "$SUM" = 02e589e369f7d7bb25023d7e2f4fca8f1fc9de47a16f2b1fe2b38622a1c681e0 ] ||
     die "this game.xex is not the one the port is made for (Title ID 555308B7, Title Update 4, v0.0.4.6): $SUM"
 fi
-for t in clang clang++ cmake ninja git python3 glslangValidator; do command -v $t > /dev/null || die "not installed: $t"; done
+# make is for GCC: it links with JOBS processes through it, and with one for hours where there is none.
+for t in clang clang++ cmake ninja make git python3 glslangValidator; do command -v $t > /dev/null || die "not installed: $t"; done
 python3 -c 'from compression import zstd' 2> /dev/null || die "Python 3.14 or newer is needed (compression.zstd)"
 python3 -c 'import numpy' 2> /dev/null || die "not installed: Python's numpy"
 python3 -c 'import sys; sys.path.insert(0, "tools/pyshim"); import xxhash' 2> /dev/null || die "not installed: libxxhash"
@@ -79,7 +80,7 @@ if todo code "$LOGS/code.done"; then
   say "code: PowerPC to C++ (a few minutes)"
   rm -f "$LOGS/code.done"
   (cd app && REXGLUE_DUMP_IMAGE=../out/renut_image.bin run code "$REXGLUE" --no-vfs_index codegen --ignore-stamp renut_manifest.toml)
-  say "code: the optimising passes (about a quarter of an hour)"
+  say "code: the optimising passes (about half an hour)"
   run code "$PY" tools/embed_watchdogs_assets.py
   run code "$PY" tools/shader_table_from_release.py "$PORT"
   RENUT_POST_JOBS="$JOBS" run code "$PY" tools/post_codegen.py
@@ -100,7 +101,7 @@ if todo nro "$B/renut.nro"; then
   mapfile -t OWN < <(ninja -C "$B" -t targets all | sed -nE 's/^(CMakeFiles\/[^:]*\.obj): .*/\1/p' | grep -v renut_recomp)
   run nro ninja -C "$B" -j "$JOBS" "${OWN[@]}"
   run nro "$PY" tools/check_hook_calls.py --build "$B" --nm "$DEVKITPRO/devkitA64/bin/aarch64-none-elf-gcc-nm" --fix
-  say "nro: the game's code (half an hour or more; the link at the end is quiet for a while)"
+  say "nro: the game's code (half an hour; the link at the end is quiet for most of it)"
   run nro ninja -C "$B" -j "$JOBS" renut
 fi
 
